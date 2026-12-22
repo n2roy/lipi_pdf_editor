@@ -4,7 +4,20 @@ version = "0.1.0"
 edition = "2024"
 
 [dependencies]
+arboard = "3.7.0"
 eframe = "0.38.1"
 hayro = "0.10.0"
 lopdf = "0.48.0"
 rfd = "0.18.0"
+
+# Optimize dependencies even in dev builds (Zed / cargo run) so rendering stays fast.
+[profile.dev.package."*"]
+opt-level = 2
+
+# Maximum performance and minimal binary size for installed Windows builds.
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
