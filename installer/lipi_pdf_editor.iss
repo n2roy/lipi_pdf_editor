@@ -1,8 +1,8 @@
 ; Lipi PDF Editor Windows Installer (Inno Setup 6)
-; Builds: installer\LipiPDFEditor-Setup-0.1.0.exe
+; Builds: installer\LipiPDFEditor-Setup-1.0.1.exe
 
 #define AppName "Lipi PDF Editor"
-#define AppVersion "0.1.0"
+#define AppVersion "1.0.1"
 #define AppPublisher "Lipi PDF Editor"
 #define AppExeName "lipi_pdf_editor.exe"
 #define AppProgId "LipiPDFEditor.pdf"
@@ -13,6 +13,8 @@ AppId={{8D6B9E5C-4D9A-4B21-9D1C-6A3F1B8E2026}
 AppName={#AppName}
 AppVersion={#AppVersion}
 AppPublisher={#AppPublisher}
+VersionInfoVersion={#AppVersion}
+VersionInfoProductVersion={#AppVersion}
 DefaultDirName={autopf}\{#AppName}
 DefaultGroupName={#AppName}
 DisableProgramGroupPage=yes
