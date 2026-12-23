@@ -16,6 +16,23 @@
 
 ---
 
+<p align="center">
+  <a href="https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.2.exe">
+    <img src="https://img.shields.io/badge/Download%20Latest-v1.0.2%20(.exe)-2276D2?style=for-the-badge&logo=windows&logoColor=white" alt="Download Lipi PDF Editor v1.0.2" />
+  </a>
+</p>
+
+## Download (Windows Installer)
+
+| Version | Installer | Size | Notes |
+| :--- | :--- | :--- | :--- |
+| **v1.0.2 (Latest)** | [LipiPDFEditor-Setup-1.0.2.exe](https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.2.exe) | 7.96 MB | Direct PDF text editing, Word/Docs formatting bar, drag-resize/move text boxes, RGB & PDF eyedropper, Print, Open Recent, Create New PDF, page drag-reorder & multi-select rotate, Help & GitHub update checker |
+| **v1.0.1** | [LipiPDFEditor-Setup-1.0.1.exe](https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.1.exe) | 7.77 MB | Previous release — new app icon, Windows installer & PDF associations |
+
+Browse all installers: [github.com/n2roy/lipi_pdf_editor/tree/master/installer](https://github.com/n2roy/lipi_pdf_editor/tree/master/installer)
+
+---
+
 ## Preview
 
 <p align="center">
@@ -103,7 +120,7 @@
 
 ## Installation (Windows)
 
-Run **`installer\LipiPDFEditor-Setup-1.0.2.exe`** (built with Inno Setup 6) to install Lipi PDF Editor:
+Download and run [**LipiPDFEditor-Setup-1.0.2.exe (Latest)**](https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.2.exe) (or pick a version from the [Download table](#download-windows-installer) at the top):
 - Optional Desktop and Start Menu shortcuts with the Lipi app icon
 - Adds **Open with Lipi PDF Editor** to the `.pdf` right-click menu
 - Registers Lipi PDF Editor in Windows **Open With** and **Default Apps**
