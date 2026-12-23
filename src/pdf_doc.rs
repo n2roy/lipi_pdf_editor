@@ -6,6 +6,11 @@ use lopdf::content::{Content, Operation};
 use lopdf::{Dictionary, Document, Error as LopdfError, LoadOptions, Object, ObjectId, Stream, decode_text_string};
 
 use crate::image_adjust::{ImageAdjustments, apply_adjustments};
+use crate::pdf_text_edit::{
+    EditedTextRun, PageTextKind, TextOpRef, bake_edited_text_on_page,
+    bake_formatted_text_note_ops, extract_page_text_runs, strip_text_run_ops,
+};
+use crate::text_format::TextFormatStyle;
 use crate::signature::{
     DigitalSignatureInfo, TrustStore, extract_and_verify_signatures, refresh_signature_trust,
 };
@@ -50,6 +55,10 @@ pub struct TextAnnotation {
     pub text: String,
     pub font_size: f32,
     pub color: [u8; 3],
+    pub style: TextFormatStyle,
+    pub font_path: Option<PathBuf>,
+    pub font_face_index: u32,
+    pub box_width: Option<f32>,
 }
 
 /// A semi-transparent highlight rectangle placed on a page in top-left unscaled page points.
@@ -137,6 +146,7 @@ pub struct PaintAnnotation {
 #[derive(Clone, Debug)]
 pub enum Annotation {
     Text(TextAnnotation),
+    EditedText(EditedTextRun),
     Highlight(HighlightAnnotation),
     Image(ImageAnnotation),
     Paint(PaintAnnotation),
@@ -146,6 +156,7 @@ impl Annotation {
     pub fn page_uid(&self) -> u64 {
         match self {
             Self::Text(t) => t.page_uid,
+            Self::EditedText(e) => e.page_uid,
             Self::Highlight(h) => h.page_uid,
             Self::Image(i) => i.page_uid,
             Self::Paint(p) => p.page_uid,
@@ -158,6 +169,10 @@ impl Annotation {
                 let (x, y) = (t.x, t.y);
                 t.x = (old_height - y - t.font_size).max(0.0);
                 t.y = x;
+            }
+            Self::EditedText(e) => {
+                let [x, y, w, ht] = e.original.display_bbox;
+                e.original.display_bbox = [(old_height - (y + ht)).max(0.0), x, ht, w];
             }
             Self::Highlight(h) => {
                 let [x, y, w, ht] = h.rect;
@@ -193,6 +208,10 @@ impl Annotation {
                 let (x, y) = (t.x, t.y);
                 t.x = y;
                 t.y = (old_width - x - t.font_size).max(0.0);
+            }
+            Self::EditedText(e) => {
+                let [x, y, w, ht] = e.original.display_bbox;
+                e.original.display_bbox = [y, (old_width - (x + w)).max(0.0), ht, w];
             }
             Self::Highlight(h) => {
                 let [x, y, w, ht] = h.rect;
@@ -305,6 +324,53 @@ impl PdfDoc {
         match Self::try_open_bytes(bytes, path, None, &trust) {
             OpenPdfResult::Opened(doc) => Ok(doc),
             OpenPdfResult::PasswordRequired { .. } => Err("PDF requires a password".to_string()),
+            OpenPdfResult::Error(e) => Err(e),
+        }
+    }
+
+    /// Create a brand-new blank single-page PDF in memory with size `(width, height)` in points
+    /// (e.g. `(595.0, 842.0)` for A4).
+    pub fn new_blank(size_pt: (f32, f32)) -> Result<Self, String> {
+        let w = f64::from(size_pt.0.max(72.0));
+        let h = f64::from(size_pt.1.max(72.0));
+        let mut doc = Document::with_version("1.4");
+        let pages_id = doc.new_object_id();
+        let mut page = Dictionary::new();
+        page.set("Type", Object::Name(b"Page".to_vec()));
+        page.set("Parent", Object::Reference(pages_id));
+        page.set(
+            "MediaBox",
+            Object::Array(vec![
+                Object::Real(0.0),
+                Object::Real(0.0),
+                Object::Real(w),
+                Object::Real(h),
+            ]),
+        );
+        page.set("Resources", Dictionary::new());
+        let page_id = doc.add_object(page);
+
+        let mut pages = Dictionary::new();
+        pages.set("Type", Object::Name(b"Pages".to_vec()));
+        pages.set("Kids", Object::Array(vec![Object::Reference(page_id)]));
+        pages.set("Count", Object::Integer(1));
+        doc.objects.insert(pages_id, Object::Dictionary(pages));
+
+        let mut catalog = Dictionary::new();
+        catalog.set("Type", Object::Name(b"Catalog".to_vec()));
+        catalog.set("Pages", Object::Reference(pages_id));
+        let catalog_id = doc.add_object(catalog);
+        doc.trailer.set("Root", Object::Reference(catalog_id));
+
+        let mut buf = Vec::new();
+        doc.save_to(&mut buf)
+            .map_err(|err| format!("Failed to create blank PDF: {err}"))?;
+        let trust = TrustStore::default();
+        match Self::try_open_bytes(buf, None, None, &trust) {
+            OpenPdfResult::Opened(pdf) => Ok(pdf),
+            OpenPdfResult::PasswordRequired { .. } => {
+                Err("Unexpected password prompt on blank PDF".to_string())
+            }
             OpenPdfResult::Error(e) => Err(e),
         }
     }
@@ -720,7 +786,7 @@ impl PdfDoc {
                         true
                     }
                 }
-                Annotation::Text(_) => true,
+                Annotation::Text(_) | Annotation::EditedText(_) => true,
             }
         });
 
@@ -770,7 +836,7 @@ impl PdfDoc {
             Annotation::Image(img) => RemovedOverlayId::Image(img.id),
             Annotation::Paint(p) => RemovedOverlayId::Paint(p.id),
             Annotation::Highlight(h) => RemovedOverlayId::Highlight(h.id),
-            Annotation::Text(_) => RemovedOverlayId::Text,
+            Annotation::Text(_) | Annotation::EditedText(_) => RemovedOverlayId::Text,
         })
     }
 
@@ -929,6 +995,11 @@ impl PdfDoc {
             .map(|mut a| {
                 match &mut a {
                     Annotation::Text(t) => t.page_uid = dup_uid,
+                    Annotation::EditedText(e) => {
+                        e.page_uid = dup_uid;
+                        e.id = *next_overlay_id;
+                        *next_overlay_id = next_overlay_id.saturating_add(1);
+                    }
                     Annotation::Highlight(h) => {
                         h.page_uid = dup_uid;
                         h.id = *next_overlay_id;
@@ -1005,14 +1076,9 @@ impl PdfDoc {
         self.save_as_with_options(path, false)
     }
 
-    /// Save the edited PDF to `path`, optionally stamping verified digital signatures with
-    /// the clean white `"Signature Verified"` + green tick appearance (replacing the baked
-    /// `"Signature Not Verified"` / yellow `?` widget appearance).
-    pub fn save_as_with_options(
-        &mut self,
-        path: &Path,
-        bake_verified_sigs: bool,
-    ) -> Result<(), String> {
+    /// Build a complete baked PDF byte buffer (all live edits applied) without altering
+    /// `self.dirty`, `self.saved_once`, or re-editability. Used for printing and saving.
+    pub fn build_baked_pdf_bytes(&self, bake_verified_sigs: bool) -> Result<Vec<u8>, String> {
         let mut working_doc = self.document.clone();
         rebuild_pages_tree(&mut working_doc, &self.page_ids)?;
         bake_annotations(
@@ -1033,6 +1099,18 @@ impl PdfDoc {
         working_doc
             .save_to(&mut out_bytes)
             .map_err(|err| format!("Failed to serialize PDF: {err}"))?;
+        Ok(out_bytes)
+    }
+
+    /// Save the edited PDF to `path`, optionally stamping verified digital signatures with
+    /// the clean white `"Signature Verified"` + green tick appearance (replacing the baked
+    /// `"Signature Not Verified"` / yellow `?` widget appearance).
+    pub fn save_as_with_options(
+        &mut self,
+        path: &Path,
+        bake_verified_sigs: bool,
+    ) -> Result<(), String> {
+        let out_bytes = self.build_baked_pdf_bytes(bake_verified_sigs)?;
 
         std::fs::write(path, &out_bytes)
             .map_err(|err| format!("Failed to write '{}': {err}", path.display()))?;
@@ -1047,6 +1125,103 @@ impl PdfDoc {
         self.saved_once = true;
         self.dirty = false;
         Ok(())
+    }
+
+    pub fn extract_text_runs_for_page(&self, page_index: usize) -> PageTextKind {
+        let Some(&page_id) = self.page_ids.get(page_index) else {
+            return PageTextKind::Empty;
+        };
+        let Some(page_uid) = self.page_uids.get(page_index).copied() else {
+            return PageTextKind::Empty;
+        };
+        let geom = read_page_geometry(&self.document, page_id);
+        extract_page_text_runs(&self.document, page_id, page_uid, geom.crop_box, geom.rotate)
+    }
+
+    /// Insert or update an edited existing PDF text run (keeps re-editing idempotent even after Save).
+    pub fn upsert_edited_text(&mut self, edit: EditedTextRun) {
+        if let Some(existing) = self.annotations.iter_mut().find_map(|ann| match ann {
+            Annotation::EditedText(e)
+                if e.page_uid == edit.page_uid && e.original.id == edit.original.id =>
+            {
+                Some(e)
+            }
+            _ => None,
+        }) {
+            *existing = edit;
+        } else {
+            self.annotations.push(Annotation::EditedText(edit));
+        }
+        self.dirty = true;
+    }
+
+    /// Update the text/style/font/position of an existing `Add Text` annotation on `page_uid`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_text_annotation(
+        &mut self,
+        page_uid: u64,
+        text_index_on_page: usize,
+        x: f32,
+        y: f32,
+        new_text: String,
+        style: TextFormatStyle,
+        font_path: Option<PathBuf>,
+        font_face_index: u32,
+        box_width: Option<f32>,
+    ) -> bool {
+        let mut seen = 0usize;
+        for ann in &mut self.annotations {
+            if let Annotation::Text(t) = ann
+                && t.page_uid == page_uid
+            {
+                if seen == text_index_on_page {
+                    t.x = x;
+                    t.y = y;
+                    t.text = new_text;
+                    t.font_size = style.font_size;
+                    t.color = style.color_rgb;
+                    t.style = style;
+                    t.font_path = font_path;
+                    t.font_face_index = font_face_index;
+                    t.box_width = box_width;
+                    self.dirty = true;
+                    return true;
+                }
+                seen += 1;
+            }
+        }
+        false
+    }
+
+    /// Build temporary in-memory PDF bytes with edited runs' original operators (and any
+    /// actively-edited run's operators) stripped so live canvas preview hides old text cleanly
+    /// without opaque white-box patches or ghost letters peeking behind the editor.
+    pub fn build_preview_bytes_with_stripped_runs(
+        &self,
+        page_index: usize,
+        extra_ops: &[TextOpRef],
+    ) -> Option<Vec<u8>> {
+        let &page_id = self.page_ids.get(page_index)?;
+        let page_uid = self.page_uids.get(page_index).copied()?;
+        let mut ops_to_strip: Vec<TextOpRef> = self
+            .annotations
+            .iter()
+            .filter_map(|ann| match ann {
+                Annotation::EditedText(e) if e.page_uid == page_uid => Some(&e.original.ops),
+                _ => None,
+            })
+            .flatten()
+            .cloned()
+            .collect();
+        ops_to_strip.extend(extra_ops.iter().cloned());
+        if ops_to_strip.is_empty() {
+            return None;
+        }
+        let mut working = self.document.clone();
+        strip_text_run_ops(&mut working, page_id, &ops_to_strip).ok()?;
+        let mut buf = Vec::new();
+        working.save_to(&mut buf).ok()?;
+        Some(buf)
     }
 
     fn refresh_dirty_after_edit(&mut self) {
@@ -1399,6 +1574,8 @@ fn bake_annotations(
     }
 
     let mut helvetica_font_id: Option<ObjectId> = None;
+    let mut embedded_edit_fonts: std::collections::HashMap<(PathBuf, u32), ObjectId> =
+        std::collections::HashMap::new();
 
     for (page_index, (&page_id, &page_uid)) in page_ids.iter().zip(page_uids.iter()).enumerate() {
         let page_anns: Vec<&Annotation> = annotations
@@ -1413,8 +1590,30 @@ fn bake_annotations(
         let mut ops: Vec<Operation> = Vec::new();
         let mut needs_font = false;
 
+        // First strip original text operators & emit TrueType-embedded replacement text.
+        let edited_texts: Vec<&EditedTextRun> = page_anns
+            .iter()
+            .filter_map(|a| match a {
+                Annotation::EditedText(e) => Some(e),
+                _ => None,
+            })
+            .collect();
+        if !edited_texts.is_empty() {
+            let edit_ops = bake_edited_text_on_page(
+                doc,
+                page_id,
+                page_index,
+                geom.rotate,
+                &edited_texts,
+                &mut embedded_edit_fonts,
+                add_font_to_page,
+            )?;
+            ops.extend(edit_ops);
+        }
+
         for (ann_idx, ann) in page_anns.iter().enumerate() {
             match ann {
+                Annotation::EditedText(_) => {}
                 Annotation::Highlight(h) => {
                     let alpha = (f64::from(h.color[3]) / 255.0).clamp(0.05, 1.0);
                     let gs_name = format!("LipiGS_{page_index}_{ann_idx}_{}", doc.max_id);
@@ -1480,57 +1679,181 @@ fn bake_annotations(
                     if t.text.is_empty() {
                         continue;
                     }
-                    needs_font = true;
-                    let (px, py) = geom.display_point_to_pdf(t.x, t.y + t.font_size);
-                    let line_height = t.font_size * 1.25;
+                    let mut style = t.style.clone();
+                    style.font_size = t.font_size.max(1.0);
+                    style.color_rgb = t.color;
 
-                    ops.push(Operation::new("q", vec![]));
-                    ops.push(Operation::new("BT", vec![]));
-                    ops.push(Operation::new(
-                        "Tf",
-                        vec![
-                            Object::Name(b"LipiHelv".to_vec()),
-                            Object::Real(f64::from(t.font_size)),
-                        ],
-                    ));
-                    ops.push(Operation::new(
-                        "rg",
-                        vec![
-                            Object::Real(f64::from(t.color[0]) / 255.0),
-                            Object::Real(f64::from(t.color[1]) / 255.0),
-                            Object::Real(f64::from(t.color[2]) / 255.0),
-                        ],
-                    ));
-
+                    let (px, py) = geom.display_point_to_pdf(t.x, t.y + style.font_size);
                     let (a, b, c, d) = match geom.rotate.rem_euclid(360) {
                         90 => (0.0, 1.0, -1.0, 0.0),
                         180 => (-1.0, 0.0, 0.0, -1.0),
                         270 => (0.0, -1.0, 1.0, 0.0),
                         _ => (1.0, 0.0, 0.0, 1.0),
                     };
-                    ops.push(Operation::new(
-                        "Tm",
-                        vec![
-                            Object::Real(a),
-                            Object::Real(b),
-                            Object::Real(c),
-                            Object::Real(d),
-                            Object::Real(f64::from(px)),
-                            Object::Real(f64::from(py)),
-                        ],
-                    ));
-                    ops.push(Operation::new("TL", vec![Object::Real(f64::from(line_height))]));
+                    let base_cm = [a, b, c, d, f64::from(px), f64::from(py)];
+                    let box_w = f64::from(t.box_width.unwrap_or(0.0).max(0.0));
 
-                    for (line_idx, line) in t.text.lines().enumerate() {
-                        if line_idx > 0 {
-                            ops.push(Operation::new("T*", vec![]));
+                    if let Some(fp) = t.font_path.as_ref().filter(|p| p.is_file()) {
+                        let note_ops = bake_formatted_text_note_ops(
+                            doc,
+                            page_id,
+                            page_index,
+                            ann_idx,
+                            &t.text,
+                            fp,
+                            t.font_face_index,
+                            &style,
+                            base_cm,
+                            box_w,
+                            &mut embedded_edit_fonts,
+                            add_font_to_page,
+                        )?;
+                        ops.extend(note_ops);
+                        continue;
+                    }
+
+                    // Fallback to Helvetica Type1 when no font file is attached/available.
+                    needs_font = true;
+                    let fs = f64::from(style.font_size);
+                    let line_height = f64::from(style.line_height_pt());
+                    let indent = f64::from(style.indent_pt());
+                    let wrap_inner = t
+                        .box_width
+                        .map(|w| (w - style.indent_pt()).max(style.font_size * 2.0));
+                    let lines: Vec<String> = crate::text_format::wrap_text_lines(
+                        &t.text,
+                        wrap_inner,
+                        |l| l.chars().count() as f32 * style.font_size * 0.52,
+                    );
+                    let line_widths: Vec<f64> = lines
+                        .iter()
+                        .map(|l| l.chars().count() as f64 * fs * 0.52)
+                        .collect();
+                    let max_w = line_widths.iter().copied().fold(0.0_f64, f64::max);
+                    let eff_block_w = box_w.max(max_w);
+                    let shear = if style.italic { 0.2125 } else { 0.0 };
+                    let tr = f64::from(t.color[0]) / 255.0;
+                    let tg = f64::from(t.color[1]) / 255.0;
+                    let tb = f64::from(t.color[2]) / 255.0;
+
+                    ops.push(Operation::new("q", vec![]));
+                    ops.push(Operation::new(
+                        "cm",
+                        base_cm.into_iter().map(Object::Real).collect(),
+                    ));
+                    if let Some(hl) = style.highlight_rgb {
+                        ops.push(Operation::new("q", vec![]));
+                        ops.push(Operation::new(
+                            "rg",
+                            vec![
+                                Object::Real(f64::from(hl[0]) / 255.0),
+                                Object::Real(f64::from(hl[1]) / 255.0),
+                                Object::Real(f64::from(hl[2]) / 255.0),
+                            ],
+                        ));
+                        for (li, line) in lines.iter().enumerate() {
+                            if line.is_empty() {
+                                continue;
+                            }
+                            let lx = indent
+                                + f64::from(TextFormatStyle::line_x_offset(
+                                    style.align,
+                                    line_widths[li] as f32,
+                                    eff_block_w as f32,
+                                ));
+                            let ly = -(li as f64) * line_height;
+                            ops.push(Operation::new(
+                                "re",
+                                vec![
+                                    Object::Real(lx - 1.5),
+                                    Object::Real(ly - 0.22 * fs),
+                                    Object::Real(line_widths[li] + 3.0),
+                                    Object::Real(fs * 1.15),
+                                ],
+                            ));
+                            ops.push(Operation::new("f", vec![]));
                         }
+                        ops.push(Operation::new("Q", vec![]));
+                    }
+                    ops.push(Operation::new("BT", vec![]));
+                    ops.push(Operation::new(
+                        "Tf",
+                        vec![Object::Name(b"LipiHelv".to_vec()), Object::Real(fs)],
+                    ));
+                    ops.push(Operation::new(
+                        "rg",
+                        vec![Object::Real(tr), Object::Real(tg), Object::Real(tb)],
+                    ));
+                    if style.bold {
+                        ops.push(Operation::new("Tr", vec![Object::Integer(2)]));
+                        ops.push(Operation::new("w", vec![Object::Real((fs * 0.032).max(0.2))]));
+                        ops.push(Operation::new(
+                            "RG",
+                            vec![Object::Real(tr), Object::Real(tg), Object::Real(tb)],
+                        ));
+                    }
+                    for (line_idx, line) in lines.iter().enumerate() {
+                        if line.is_empty() {
+                            continue;
+                        }
+                        let lx = indent
+                            + f64::from(TextFormatStyle::line_x_offset(
+                                style.align,
+                                line_widths[line_idx] as f32,
+                                eff_block_w as f32,
+                            ));
+                        let ly = -(line_idx as f64) * line_height;
+                        ops.push(Operation::new(
+                            "Tm",
+                            vec![
+                                Object::Real(1.0),
+                                Object::Real(0.0),
+                                Object::Real(shear),
+                                Object::Real(1.0),
+                                Object::Real(lx),
+                                Object::Real(ly),
+                            ],
+                        ));
                         ops.push(Operation::new(
                             "Tj",
                             vec![Object::string_literal(encode_winansi_lossy(line))],
                         ));
                     }
+                    if style.bold {
+                        ops.push(Operation::new("Tr", vec![Object::Integer(0)]));
+                    }
                     ops.push(Operation::new("ET", vec![]));
+                    if style.underline || style.strikethrough {
+                        ops.push(Operation::new("q", vec![]));
+                        ops.push(Operation::new(
+                            "RG",
+                            vec![Object::Real(tr), Object::Real(tg), Object::Real(tb)],
+                        ));
+                        ops.push(Operation::new("w", vec![Object::Real((fs * 0.062).max(0.5))]));
+                        for (li, line) in lines.iter().enumerate() {
+                            if line.is_empty() {
+                                continue;
+                            }
+                            let lx = indent
+                                + f64::from(TextFormatStyle::line_x_offset(
+                                    style.align,
+                                    line_widths[li] as f32,
+                                    eff_block_w as f32,
+                                ));
+                            let ly = -(li as f64) * line_height;
+                            if style.underline {
+                                ops.push(Operation::new("m", vec![Object::Real(lx), Object::Real(ly - 0.12 * fs)]));
+                                ops.push(Operation::new("l", vec![Object::Real(lx + line_widths[li]), Object::Real(ly - 0.12 * fs)]));
+                                ops.push(Operation::new("S", vec![]));
+                            }
+                            if style.strikethrough {
+                                ops.push(Operation::new("m", vec![Object::Real(lx), Object::Real(ly + 0.28 * fs)]));
+                                ops.push(Operation::new("l", vec![Object::Real(lx + line_widths[li]), Object::Real(ly + 0.28 * fs)]));
+                                ops.push(Operation::new("S", vec![]));
+                            }
+                        }
+                        ops.push(Operation::new("Q", vec![]));
+                    }
                     ops.push(Operation::new("Q", vec![]));
                 }
                 Annotation::Image(img) => {
@@ -2423,6 +2746,10 @@ mod tests {
             text: "Edited page 2".to_string(),
             font_size: 16.0,
             color: [10, 20, 30],
+            style: TextFormatStyle::from_basic("Arial", 16.0, [10, 20, 30], false, false),
+            font_path: None,
+            font_face_index: 0,
+            box_width: None,
         }));
         doc.add_annotation(Annotation::Highlight(HighlightAnnotation {
             id: next_img_id,
@@ -2801,6 +3128,10 @@ mod tests {
             text: "Edited locked PDF".to_string(),
             font_size: 14.0,
             color: [0, 0, 0],
+            style: TextFormatStyle::from_basic("Arial", 14.0, [0, 0, 0], false, false),
+            font_path: None,
+            font_face_index: 0,
+            box_width: None,
         }));
 
         let temp_path = std::env::temp_dir().join("lipi_unlocked_saved_test.pdf");
@@ -3001,5 +3332,98 @@ mod tests {
             "expected desaturated neutral gray in exported PDF, got {px:?}"
         );
         let _ = std::fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn formatted_text_note_saves_and_renders_with_hayro() {
+        let mut doc = PdfDoc::from_bytes(make_test_pdf(1), None).expect("open 1-page pdf");
+        let uid = doc.page_uid_at(0).unwrap();
+        let style = TextFormatStyle {
+            font_family: "Arial".to_string(),
+            font_size: 16.0,
+            bold: true,
+            italic: true,
+            underline: true,
+            strikethrough: true,
+            color_rgb: [20, 40, 120],
+            highlight_rgb: Some([255, 242, 117]),
+            align: crate::text_format::TextAlign::Center,
+            line_spacing: 1.5,
+            indent_level: 1,
+            ..Default::default()
+        };
+        let font_path = ["C:\\Windows\\Fonts\\arial.ttf"]
+            .into_iter()
+            .map(PathBuf::from)
+            .find(|p| p.is_file());
+        doc.add_annotation(Annotation::Text(TextAnnotation {
+            page_uid: uid,
+            x: 60.0,
+            y: 80.0,
+            text: "• First line\n• Second".to_string(),
+            font_size: 16.0,
+            color: [20, 40, 120],
+            style,
+            font_path,
+            font_face_index: 0,
+            box_width: Some(220.0),
+        }));
+
+        let temp_path = std::env::temp_dir().join("lipi_formatted_text_test.pdf");
+        doc.save_as(&temp_path).expect("save formatted text pdf");
+        assert_eq!(doc.page_annotation_count(0), 1);
+
+        let saved_bytes = Arc::new(std::fs::read(&temp_path).unwrap());
+        let hayro_pdf = hayro::hayro_syntax::Pdf::new(saved_bytes).expect("hayro open");
+        let page = hayro_pdf.pages().get(0).unwrap();
+        let pixmap = hayro::render(
+            page,
+            &hayro::RenderCache::new(),
+            &hayro::hayro_interpret::InterpreterSettings::default(),
+            &hayro::RenderSettings::default(),
+            &hayro::PixmapSettings {
+                x_scale: 1.0,
+                y_scale: 1.0,
+                bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+            },
+        );
+        // Check that pixels inside the formatted text block are no longer all pure white
+        let mut non_white = 0usize;
+        for y in 75..150 {
+            for x in 70..320 {
+                let px = pixmap.sample(x, y);
+                if px.r < 245 || px.g < 245 || px.b < 245 {
+                    non_white += 1;
+                }
+            }
+        }
+        assert!(non_white > 100, "expected rendered formatted text pixels, got {non_white}");
+        let _ = std::fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn new_blank_pdf_supports_add_reorder_and_delete() {
+        let mut doc = PdfDoc::new_blank((595.0, 842.0)).expect("create blank A4 pdf");
+        assert_eq!(doc.page_count(), 1);
+        assert_eq!(doc.file_name(), "Untitled.pdf");
+
+        let p2 = doc.insert_blank_page(1, (595.0, 842.0)).expect("add page 2");
+        assert_eq!(p2, 1);
+        assert_eq!(doc.page_count(), 2);
+
+        let uid0 = doc.page_uid_at(0).unwrap();
+        let uid1 = doc.page_uid_at(1).unwrap();
+        assert_eq!(doc.move_page(1, 0).expect("move page 2 to top"), 0);
+        assert_eq!(doc.page_uid_at(0).unwrap(), uid1);
+        assert_eq!(doc.page_uid_at(1).unwrap(), uid0);
+
+        let after_del = doc.delete_page(0).expect("delete first page");
+        assert_eq!(after_del, 0);
+        assert_eq!(doc.page_count(), 1);
+        assert!(doc.delete_page(0).is_err(), "must guard last remaining page");
+
+        let saved = doc.build_baked_pdf_bytes(false).expect("bake blank pdf");
+        let hayro_pdf = hayro::hayro_syntax::Pdf::new(Arc::new(saved)).expect("hayro open");
+        assert_eq!(hayro_pdf.pages().len(), 1);
     }
 }

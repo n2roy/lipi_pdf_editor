@@ -8,6 +8,7 @@ pub enum IconKind {
     Prev,
     Next,
     Select,
+    EditText,
     AddText,
     Highlight,
     InsertImage,
@@ -19,6 +20,18 @@ pub enum IconKind {
     Info,
     Adjustments,
     ThemeToggle,
+    AlignLeft,
+    AlignCenter,
+    AlignRight,
+    LineSpacing,
+    BulletList,
+    NumberList,
+    DecreaseIndent,
+    IncreaseIndent,
+    ClearFormatting,
+    Eyedropper,
+    Print,
+    Help,
 }
 
 /// Draw a selectable toolbar button with a crisp left-aligned vector icon.
@@ -207,6 +220,22 @@ pub fn paint_icon(
             ];
             p.add(egui::Shape::convex_polygon(arrow, color, egui::Stroke::NONE));
         }
+        IconKind::EditText => {
+            // Crisp angled edit pencil over a horizontal text baseline.
+            let body = vec![pt(4.2, 8.6), pt(9.8, 2.6), pt(11.6, 4.4), pt(6.0, 10.4)];
+            p.add(egui::Shape::closed_line(body, stroke));
+            let tip = vec![pt(3.0, 11.4), pt(4.2, 8.6), pt(6.0, 10.4)];
+            p.add(egui::Shape::convex_polygon(
+                tip,
+                if dark_mode {
+                    egui::Color32::from_rgb(100, 185, 255)
+                } else {
+                    egui::Color32::from_rgb(28, 105, 210)
+                },
+                egui::Stroke::NONE,
+            ));
+            p.line_segment([pt(1.8, 12.2), pt(12.2, 12.2)], thin);
+        }
         IconKind::AddText => {
             p.line_segment([pt(2.6, 2.8), pt(11.4, 2.8)], egui::Stroke::new(1.8 * u, color));
             p.line_segment([pt(7.0, 2.8), pt(7.0, 11.8)], egui::Stroke::new(1.8 * u, color));
@@ -372,6 +401,110 @@ pub fn paint_icon(
                 egui::CornerRadius::ZERO,
                 egui::Stroke::new(stroke_w, border_color),
                 egui::StrokeKind::Inside,
+            );
+        }
+        IconKind::AlignLeft => {
+            p.line_segment([pt(2.0, 3.0), pt(12.0, 3.0)], stroke);
+            p.line_segment([pt(2.0, 6.0), pt(8.5, 6.0)], stroke);
+            p.line_segment([pt(2.0, 9.0), pt(11.5, 9.0)], stroke);
+            p.line_segment([pt(2.0, 11.8), pt(7.5, 11.8)], stroke);
+        }
+        IconKind::AlignCenter => {
+            p.line_segment([pt(2.0, 3.0), pt(12.0, 3.0)], stroke);
+            p.line_segment([pt(3.8, 6.0), pt(10.2, 6.0)], stroke);
+            p.line_segment([pt(2.4, 9.0), pt(11.6, 9.0)], stroke);
+            p.line_segment([pt(4.2, 11.8), pt(9.8, 11.8)], stroke);
+        }
+        IconKind::AlignRight => {
+            p.line_segment([pt(2.0, 3.0), pt(12.0, 3.0)], stroke);
+            p.line_segment([pt(5.5, 6.0), pt(12.0, 6.0)], stroke);
+            p.line_segment([pt(2.5, 9.0), pt(12.0, 9.0)], stroke);
+            p.line_segment([pt(6.5, 11.8), pt(12.0, 11.8)], stroke);
+        }
+        IconKind::LineSpacing => {
+            // Up/down arrow on left + 3 lines on right
+            p.line_segment([pt(3.2, 2.2), pt(3.2, 11.8)], stroke);
+            p.line_segment([pt(3.2, 2.2), pt(1.5, 4.2)], thin);
+            p.line_segment([pt(3.2, 2.2), pt(4.9, 4.2)], thin);
+            p.line_segment([pt(3.2, 11.8), pt(1.5, 9.8)], thin);
+            p.line_segment([pt(3.2, 11.8), pt(4.9, 9.8)], thin);
+            p.line_segment([pt(6.6, 3.4), pt(12.2, 3.4)], stroke);
+            p.line_segment([pt(6.6, 7.0), pt(12.2, 7.0)], stroke);
+            p.line_segment([pt(6.6, 10.6), pt(12.2, 10.6)], stroke);
+        }
+        IconKind::BulletList => {
+            for y in [3.2, 7.0, 10.8] {
+                p.circle_filled(pt(2.6, y), 1.15 * u, color);
+                p.line_segment([pt(5.2, y), pt(12.2, y)], stroke);
+            }
+        }
+        IconKind::NumberList => {
+            let font = egui::FontId::proportional((5.6 * u).max(5.0));
+            for (label, y) in [("1", 3.0), ("2", 7.0), ("3", 11.0)] {
+                p.text(pt(2.4, y), egui::Align2::CENTER_CENTER, label, font.clone(), color);
+                p.line_segment([pt(5.4, y), pt(12.2, y)], stroke);
+            }
+        }
+        IconKind::DecreaseIndent => {
+            p.line_segment([pt(2.0, 2.8), pt(12.0, 2.8)], stroke);
+            p.line_segment([pt(6.0, 5.8), pt(12.0, 5.8)], stroke);
+            p.line_segment([pt(6.0, 8.6), pt(12.0, 8.6)], stroke);
+            p.line_segment([pt(2.0, 11.5), pt(12.0, 11.5)], stroke);
+            let tri = vec![pt(4.5, 5.1), pt(4.5, 9.3), pt(1.6, 7.2)];
+            p.add(egui::Shape::convex_polygon(tri, color, egui::Stroke::NONE));
+        }
+        IconKind::IncreaseIndent => {
+            p.line_segment([pt(2.0, 2.8), pt(12.0, 2.8)], stroke);
+            p.line_segment([pt(6.0, 5.8), pt(12.0, 5.8)], stroke);
+            p.line_segment([pt(6.0, 8.6), pt(12.0, 8.6)], stroke);
+            p.line_segment([pt(2.0, 11.5), pt(12.0, 11.5)], stroke);
+            let tri = vec![pt(1.6, 5.1), pt(1.6, 9.3), pt(4.5, 7.2)];
+            p.add(egui::Shape::convex_polygon(tri, color, egui::Stroke::NONE));
+        }
+        IconKind::ClearFormatting => {
+            // Stylized T with diagonal slash matching Google Docs clear formatting icon
+            p.line_segment([pt(2.5, 2.8), pt(11.5, 2.8)], stroke);
+            p.line_segment([pt(7.2, 2.8), pt(5.3, 11.4)], stroke);
+            p.line_segment([pt(3.4, 11.4), pt(7.2, 11.4)], thin);
+            p.line_segment([pt(2.2, 1.8), pt(12.0, 12.2)], egui::Stroke::new((1.4 * u).max(1.0), color));
+        }
+        IconKind::Eyedropper => {
+            // Crisp diagonal pipette / color picker icon
+            let bulb = vec![pt(9.0, 2.2), pt(11.8, 5.0), pt(10.0, 6.8), pt(7.2, 4.0)];
+            p.add(egui::Shape::convex_polygon(bulb, color, egui::Stroke::NONE));
+            p.line_segment([pt(6.3, 4.9), pt(9.1, 7.7)], egui::Stroke::new((1.5 * u).max(1.0), color));
+            let tube = vec![pt(7.2, 5.8), pt(8.2, 6.8), pt(3.8, 11.2), pt(2.8, 10.2)];
+            p.add(egui::Shape::closed_line(tube, thin));
+            p.line_segment([pt(2.8, 10.2), pt(1.8, 12.2)], stroke);
+            p.line_segment([pt(3.8, 11.2), pt(1.8, 12.2)], stroke);
+        }
+        IconKind::Print => {
+            // Crisp printer icon: top paper, middle body, bottom output sheet
+            let top = egui::Rect::from_min_max(pt(4.0, 1.8), pt(10.0, 5.2));
+            p.rect_stroke(top, egui::CornerRadius::same(1), thin, egui::StrokeKind::Inside);
+            let body = egui::Rect::from_min_max(pt(1.8, 5.0), pt(12.2, 9.6));
+            p.rect_stroke(body, egui::CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
+            p.circle_filled(pt(10.2, 6.8), 0.75 * u, color);
+            let sheet = egui::Rect::from_min_max(pt(4.0, 8.2), pt(10.0, 12.4));
+            let bg = if dark_mode {
+                egui::Color32::from_rgb(38, 42, 50)
+            } else {
+                egui::Color32::from_rgb(248, 250, 252)
+            };
+            p.rect_filled(sheet, egui::CornerRadius::same(1), bg);
+            p.rect_stroke(sheet, egui::CornerRadius::same(1), thin, egui::StrokeKind::Inside);
+            p.line_segment([pt(5.2, 10.0), pt(8.8, 10.0)], thin);
+            p.line_segment([pt(5.2, 11.4), pt(8.0, 11.4)], thin);
+        }
+        IconKind::Help => {
+            // Crisp circle with centered question mark (matches Info icon weight).
+            p.circle_stroke(c, 5.4 * u, stroke);
+            p.text(
+                egui::pos2(c.x, c.y + 0.3 * u),
+                egui::Align2::CENTER_CENTER,
+                "?",
+                egui::FontId::proportional((9.5 * u).max(8.5)),
+                color,
             );
         }
     }

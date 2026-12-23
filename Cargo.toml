@@ -1,6 +1,6 @@
 [package]
 name = "lipi_pdf_editor"
-version = "1.0.1"
+version = "1.0.2"
 edition = "2024"
 
 [dependencies]
@@ -9,6 +9,7 @@ eframe = "0.38.1"
 hayro = "0.10.0"
 lopdf = "0.48.0"
 rfd = "0.18.0"
+ttf-parser = "0.25.1"
 
 # Optimize dependencies even in dev builds (Zed / cargo run) so rendering stays fast.
 [profile.dev.package."*"]

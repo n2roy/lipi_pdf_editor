@@ -1,0 +1,170 @@
+<p align="center">
+  <img src="assets/readme_logo.png" alt="Lipi PDF Editor Logo" width="128" />
+</p>
+
+<h1 align="center">Lipi PDF Editor</h1>
+
+<p align="center">
+  A fast, native Windows PDF viewer &amp; editor built in Rust — featuring direct PDF text editing with Google Docs / Word-style formatting, Photoshop-style non-destructive image adjustments, multi-tab editing, brush/clone/eraser tools, printing, and page management.
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/version-1.0.2-blue" alt="Version 1.0.2" />
+  <img src="https://img.shields.io/badge/built%20with-Rust%202024-orange" alt="Rust 2024" />
+  <img src="https://img.shields.io/badge/platform-Windows-0078D6" alt="Windows" />
+</p>
+
+---
+
+## Preview
+
+<p align="center">
+  <img src="assets/preview.jpg" alt="Lipi PDF Editor Preview (Dark Mode)" width="100%" />
+</p>
+
+---
+
+## Features
+
+### Text Editing & Word / Docs-Style Formatting
+- **Edit Existing PDF Text (`Edit Text`)** — click any editable text run on the page to edit it directly in place while keeping the rest of the page intact. Image-based and invisible-OCR-only pages are detected and reported clearly.
+- **Smart Font Detection & Installer** — checks Windows System Fonts, per-user Windows Fonts, and Lipi's local font cache (`%APPDATA%\lipi_pdf_editor\fonts`). If a font is missing, Lipi offers to search and download it (Google Fonts) or browse a local `.ttf`/`.otf` file, installing to Windows Fonts or falling back to Lipi's local cache.
+- **Add Text (`Add Text`)** — click directly on the page to type inline, or type in the toolbar to place formatted text with a live cursor preview.
+- **Shared Formatting Toolbar** (works in both `Edit Text` and `Add Text`):
+  - **Style presets** (`Normal text`, `Title`, `Subtitle`, `Heading 1`, `Heading 2`, `Heading 3`) with live-scaled previews
+  - **Searchable font family picker** across installed Windows & cached fonts
+  - **Font size stepper** (`−`, numeric input, `+`, 4–144 pt)
+  - **Bold (`B`), Italic (`I`), Underline (`U`), Strikethrough (`S`)** (resolves bold/italic font files with faux-bold stroke and oblique shear fallbacks on export)
+  - **Color pickers** — 50 text color swatches, 18 highlight swatches, a dedicated **Custom RGB / Hex (`#RRGGBB`)** color screen, and a **Pick from PDF** eyedropper loupe
+  - **Alignment** (`Left`, `Center`, `Right`), **Line spacing** (`1.0`–`2.0`), **Bulleted & Numbered lists** (with automatic Enter continuation), **Decrease / Increase indent**, and **Clear formatting**
+- **Interactive Text Boxes** — opens at the original line width without unexpected wrapping, includes drag-to-resize handles (right, bottom, corner), a **`⋮⋮ Move`** handle to reposition anywhere on the page, and commits cleanly on outside click, `Ctrl+Enter`, or `Apply` (`Esc` cancels).
+
+### Image Editing & Photoshop-Style Adjustments
+- **Insert & Paste Images** — load PNG/JPG files or paste directly from the clipboard with **`Ctrl+V`** (keeps actual size when it fits inside the visible PDF window, or scales down proportionally to fit).
+- **Transform & Blend** — drag to move, resize with 8 handles (`Shift` locks aspect ratio), rotate from outside corners (`Shift` snaps to 15°), adjust opacity, switch between **Normal** and **Multiply** blend modes, and **Copy to All Pages**.
+- **7 Non-Destructive Image Adjustments** with live preview and undo:
+  - Brightness/Contrast
+  - Levels (`Ctrl+L`)
+  - Curves (`Ctrl+M`)
+  - Exposure
+  - Vibrance
+  - Hue/Saturation (`Ctrl+U`)
+  - Color Balance (`Ctrl+B`)
+
+### Annotation & Painting Tools
+- **Highlight** — translucent highlighter with soft partial erasing via the Eraser tool.
+- **Color Brush** — adjustable size/smoothness with **`Alt` / Pick Color from PDF** eyedropper loupe.
+- **Clone Brush** — clone pixels seamlessly from a chosen source point to touch up scanned areas.
+- **Eraser** — softly erase paint strokes, inserted images, and highlights.
+- **Per-Page Undo** (`Ctrl+Z`) across edits.
+
+### Pages, Multi-Tab Workspace & Documents
+- **Create New PDF (`Ctrl+N`)** — from the start screen or `File → Create New PDF` to create a blank editable A4 PDF.
+- **Open & Open Recent (`File → Open Recent ▸`)** — supports multi-file drag-and-drop, password-protected PDF unlocking, and persistent recent file history (up to 12 files, stored in `%APPDATA%\lipi_pdf_editor\recent_files.txt`).
+- **Re-Editable Saves** — pressing **Save** writes baked edits cleanly to disk while keeping every inserted image, text edit, annotation, and adjustment live and re-editable.
+- **Multi-Tab Editing** — open multiple PDFs side by side with truncated tab labels, horizontal scroll navigation, `Ctrl+Tab` / `Ctrl+Shift+Tab` switching, and unsaved-changes confirmation prompts when closing tabs or exiting.
+- **Pages Sidebar**:
+  - **Drag and drop** page cards up/down to reorder with a live drop-indicator line
+  - **`Shift+Click`** range selection and **`Ctrl+Click`** toggle multi-selection
+  - Top controls: `↑`, `↓`, `⟲ 90°`, `⟳ 90°`, `All ⟳`, and **`Rotate`** (active when one or more pages are selected)
+  - Bottom controls: blue **`+`** button (add blank page), **`Duplicate`**, and **`Delete Page` / `Delete Pages (N)`**
+
+### Printing, Digital Signatures & Theme
+- **In-App Printing (`File → Print...`, `Ctrl+P`)** — renders baked pages via `hayro` at 200 DPI and prints directly to any installed Windows printer (supports page ranges like `1-3, 5`, copies, Auto/Portrait/Landscape orientation, and Fit to Page / Actual Size — works even when Lipi PDF Editor is set as the default PDF viewer).
+- **Digital Signatures** — inspects embedded PDF signatures, manages trusted certificates, and optionally bakes clean verified green-tick badges when saving.
+- **Light & Dark Mode** — top-right split toggle switch with distinct shaded toolbar/tab/sidebar rows.
+- **Help / About & GitHub Updates** — `?` button next to the theme toggle showing version, developer info, **Contact the Developer**, manual **Check for Updates**, and an optional **Check for updates at startup** checkbox (unchecked by default).
+
+---
+
+## Keyboard Shortcuts
+
+| Shortcut | Action |
+| :--- | :--- |
+| `Ctrl+N` | Create new blank PDF |
+| `Ctrl+O` | Open PDF |
+| `Ctrl+S` | Save |
+| `Ctrl+Shift+S` | Save As |
+| `Ctrl+P` | Print PDF |
+| `Ctrl+W` | Close active tab |
+| `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous tab |
+| `Ctrl+Z` | Undo last edit on page |
+| `Ctrl+V` | Paste clipboard image |
+| `Ctrl++` / `Ctrl+-` / `Ctrl+0` | Zoom in / out / reset (`Ctrl+Wheel` zooms too) |
+| `Page Up` / `Page Down` | Previous / Next page |
+| `[` / `]` | Decrease / Increase brush, clone, or eraser size |
+| `Ctrl+L` / `Ctrl+M` / `Ctrl+U` / `Ctrl+B` | Levels / Curves / Hue-Saturation / Color Balance (when an image is selected) |
+| `Arrow Keys` (`Shift` for 10 pt) | Nudge selected image |
+| `Delete` / `Backspace` | Delete selected image |
+| `Enter` / `Ctrl+Enter` | Commit active text edit / adjustment or unselect image |
+| `Esc` | Cancel active edit, color picker, or dialog |
+
+---
+
+## Installation (Windows)
+
+Run **`installer\LipiPDFEditor-Setup-1.0.2.exe`** (built with Inno Setup 6) to install Lipi PDF Editor:
+- Optional Desktop and Start Menu shortcuts with the Lipi app icon
+- Adds **Open with Lipi PDF Editor** to the `.pdf` right-click menu
+- Registers Lipi PDF Editor in Windows **Open With** and **Default Apps**
+
+---
+
+## Building from Source
+
+### Prerequisites
+- [Rust toolchain](https://rustup.rs/) (edition 2024) on Windows
+- Optional: [Inno Setup 6](https://jrsoftware.org/isinfo.php) (preferred) or [NSIS](https://nsis.sourceforge.io/) to package the Windows installer
+
+### Commands
+
+```powershell
+# Run in debug mode (dependencies are pre-optimized at opt-level = 2)
+cargo run
+
+# Run the unit test suite
+cargo test
+
+# Build optimized release binary (target\release\lipi_pdf_editor.exe)
+cargo build --release
+
+# Build release binary + Windows installer (installer\LipiPDFEditor-Setup-1.0.2.exe)
+powershell -NoProfile -ExecutionPolicy Bypass -File installer\build_installer.ps1
+```
+
+---
+
+## Tech Stack & Project Structure
+
+Built with **Rust (2024 edition)** and:
+- **`eframe` / `egui` `0.38.1`** — native UI and DPI-independent vector icons
+- **`hayro` `0.10.0`** — fast PDF page rendering and print rasterization
+- **`lopdf` `0.48.0`** — PDF parsing, content-stream editing, font embedding, and saving
+- **`ttf-parser` `0.25.1`** — TrueType/OpenType metrics, glyph IDs, and font scanning
+- **`rfd` `0.18.0`** — native open/save file dialogs
+- **`arboard` `3.7.0`** — clipboard image pasting
+
+```text
+src/
+├── main.rs             # App entry point, window icon, CLI PDF arguments
+├── app.rs              # UI layout, multi-tab workspace, tools, inline text editor, modals
+├── icons.rs            # Vector toolbar & formatting icons
+├── text_format.rs      # Shared Word/Docs formatting model, palettes, hex & wrap helpers
+├── font_manager.rs     # Windows/cache font index & Google Fonts lookup/download
+├── pdf_text_edit.rs    # PDF text extraction, operator stripping & Type0 TTF embedding
+├── pdf_doc.rs          # Document model, re-editable save/bake pipeline, page operations
+├── renderer.rs         # Cached hayro page & thumbnail renderer + live preview overrides
+├── image_adjust.rs     # Photoshop-style pixel adjustment pipeline
+├── image_adjust_ui.rs  # Adjustment dialogs, histogram, and Curves spline editor
+├── print_dialog.rs     # In-app Windows print dialog & .NET PrintDocument worker
+├── signature.rs        # Digital signature inspection & local trust store
+└── updater.rs          # Background GitHub Releases update checker
+```
+
+---
+
+## Developer
+
+- **Author:** [n2roy](https://github.com/n2roy)
+- **Repository:** [github.com/n2roy/lipi_pdf_editor](https://github.com/n2roy/lipi_pdf_editor)
+- **Releases:** [github.com/n2roy/lipi_pdf_editor/releases](https://github.com/n2roy/lipi_pdf_editor/releases)

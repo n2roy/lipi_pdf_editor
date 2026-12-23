@@ -1,12 +1,17 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod font_manager;
 mod icons;
 mod image_adjust;
 mod image_adjust_ui;
 mod pdf_doc;
+mod pdf_text_edit;
+mod print_dialog;
 mod renderer;
 mod signature;
+mod text_format;
+mod updater;
 
 use std::io::Cursor;
 use std::path::PathBuf;

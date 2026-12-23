@@ -44,6 +44,7 @@ pub struct PdfRenderer {
     render_settings: RenderSettings,
     cache: HashMap<CacheKey, CachedPage>,
     thumbnail_cache: HashMap<usize, (egui::TextureHandle, egui::Vec2)>,
+    page_preview_pdfs: HashMap<usize, Arc<Pdf>>,
     access_tick: u64,
 }
 
@@ -63,6 +64,7 @@ impl PdfRenderer {
             render_settings: RenderSettings::default(),
             cache: HashMap::new(),
             thumbnail_cache: HashMap::new(),
+            page_preview_pdfs: HashMap::new(),
             access_tick: 0,
         }
     }
@@ -81,6 +83,7 @@ impl PdfRenderer {
 
         self.cache.clear();
         self.thumbnail_cache.clear();
+        self.page_preview_pdfs.clear();
         self.doc_revision = revision;
         self.doc_password = password.map(str::to_string);
 
@@ -105,6 +108,28 @@ impl PdfRenderer {
         Some(egui::vec2(w.max(1.0), h.max(1.0)))
     }
 
+    /// Override rendering of a single page with stripped preview PDF bytes (used to hide
+    /// original text cleanly in live Edit Text preview without opaque white-box patches).
+    pub fn set_page_preview_pdf(
+        &mut self,
+        page_index: usize,
+        bytes: Option<Vec<u8>>,
+        password: Option<&str>,
+    ) {
+        self.cache.retain(|k, _| k.page_index != page_index);
+        self.thumbnail_cache.remove(&page_index);
+        match bytes {
+            Some(buf) => {
+                if let Ok(pdf) = Pdf::new_with_password(Arc::new(buf), password.unwrap_or("")) {
+                    self.page_preview_pdfs.insert(page_index, Arc::new(pdf));
+                }
+            }
+            None => {
+                self.page_preview_pdfs.remove(&page_index);
+            }
+        }
+    }
+
     /// Return a cached texture for `page_index` at `zoom`, or rasterize and cache it on demand.
     pub fn get_or_render_page(
         &mut self,
@@ -113,8 +138,9 @@ impl PdfRenderer {
         zoom: f32,
     ) -> Result<RenderedPage, String> {
         let pdf = self
-            .pdf
-            .as_ref()
+            .page_preview_pdfs
+            .get(&page_index)
+            .or(self.pdf.as_ref())
             .ok_or_else(|| "No PDF document loaded".to_string())?;
         let pages = pdf.pages();
         let page = pages
