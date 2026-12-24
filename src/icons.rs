@@ -12,6 +12,7 @@ pub enum IconKind {
     AddText,
     Highlight,
     InsertImage,
+    AddShape,
     ColorBrush,
     CloneBrush,
     Eraser,
@@ -261,6 +262,19 @@ pub fn paint_icon(
             p.circle_filled(pt(4.8, 5.2), 1.2 * u, egui::Color32::from_rgb(240, 185, 50));
             let mtn = vec![pt(2.6, 10.6), pt(6.4, 6.2), pt(8.4, 8.6), pt(9.8, 7.2), pt(11.4, 10.6)];
             p.add(egui::Shape::line(mtn, thin));
+        }
+        IconKind::AddShape => {
+            // Crisp overlapping circle, square, and triangle representing the Shapes gallery
+            let accent = if dark_mode {
+                egui::Color32::from_rgb(100, 190, 255)
+            } else {
+                egui::Color32::from_rgb(30, 115, 210)
+            };
+            p.circle_stroke(pt(5.0, 5.0), 3.0 * u, stroke);
+            let sq = egui::Rect::from_min_max(pt(6.2, 5.6), pt(12.2, 11.6));
+            p.rect_stroke(sq, egui::CornerRadius::same(1), egui::Stroke::new(1.25 * u, accent), egui::StrokeKind::Inside);
+            let tri = vec![pt(4.2, 7.6), pt(7.6, 12.2), pt(1.2, 12.2)];
+            p.add(egui::Shape::closed_line(tri, thin));
         }
         IconKind::ColorBrush => {
             // Artist paintbrush: wood/accent handle -> ferrule -> curved bristle tip

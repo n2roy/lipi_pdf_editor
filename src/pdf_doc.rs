@@ -10,6 +10,7 @@ use crate::pdf_text_edit::{
     EditedTextRun, PageTextKind, TextOpRef, bake_edited_text_on_page,
     bake_formatted_text_note_ops, extract_page_text_runs, strip_text_run_ops,
 };
+use crate::shapes::{ShapeAnnotation, ShapeKind, build_shape_pdf_ops};
 use crate::text_format::TextFormatStyle;
 use crate::signature::{
     DigitalSignatureInfo, TrustStore, extract_and_verify_signatures, refresh_signature_trust,
@@ -149,6 +150,7 @@ pub enum Annotation {
     EditedText(EditedTextRun),
     Highlight(HighlightAnnotation),
     Image(ImageAnnotation),
+    Shape(ShapeAnnotation),
     Paint(PaintAnnotation),
 }
 
@@ -159,6 +161,7 @@ impl Annotation {
             Self::EditedText(e) => e.page_uid,
             Self::Highlight(h) => h.page_uid,
             Self::Image(i) => i.page_uid,
+            Self::Shape(s) => s.page_uid,
             Self::Paint(p) => p.page_uid,
         }
     }
@@ -190,6 +193,13 @@ impl Annotation {
                     rotate_buffer_90_cw(img.pixel_width, img.pixel_height, 4, &img.rgba_unmultiplied);
                 std::mem::swap(&mut img.pixel_width, &mut img.pixel_height);
                 img.rgba_unmultiplied = Arc::new(rotated);
+            }
+            Self::Shape(s) => {
+                let [x, y, w, ht] = s.rect;
+                s.rect = [(old_height - (y + ht)).max(0.0), x, ht, w];
+                if s.kind.is_open() {
+                    s.flip_y = !s.flip_y;
+                }
             }
             Self::Paint(p) => {
                 let [x, y, w, ht] = p.rect;
@@ -233,6 +243,13 @@ impl Annotation {
                 );
                 std::mem::swap(&mut img.pixel_width, &mut img.pixel_height);
                 img.rgba_unmultiplied = Arc::new(rotated);
+            }
+            Self::Shape(s) => {
+                let [x, y, w, ht] = s.rect;
+                s.rect = [y, (old_width - (x + w)).max(0.0), ht, w];
+                if s.kind.is_open() {
+                    s.flip_y = !s.flip_y;
+                }
             }
             Self::Paint(p) => {
                 let [x, y, w, ht] = p.rect;
@@ -702,6 +719,116 @@ impl PdfDoc {
         }
     }
 
+    pub fn shape_annotation(&self, id: u64) -> Option<&ShapeAnnotation> {
+        self.annotations.iter().find_map(|ann| match ann {
+            Annotation::Shape(s) if s.id == id => Some(s),
+            _ => None,
+        })
+    }
+
+    pub fn set_shape_rect(&mut self, id: u64, rect: [f32; 4]) -> bool {
+        for ann in &mut self.annotations {
+            if let Annotation::Shape(s) = ann
+                && s.id == id
+            {
+                s.rect = rect;
+                self.dirty = true;
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn set_shape_rotation(&mut self, id: u64, rotation_deg: f32) -> bool {
+        let norm = normalize_angle_deg(rotation_deg);
+        for ann in &mut self.annotations {
+            if let Annotation::Shape(s) = ann
+                && s.id == id
+            {
+                if (s.rotation_deg - norm).abs() > 1e-4 {
+                    s.rotation_deg = norm;
+                    self.dirty = true;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn update_shape_style(
+        &mut self,
+        id: u64,
+        kind: ShapeKind,
+        stroke_color: [u8; 3],
+        stroke_width: f32,
+        fill_color: Option<[u8; 3]>,
+        opacity: f32,
+    ) -> bool {
+        let sw = stroke_width.clamp(0.0, 48.0);
+        let op = opacity.clamp(0.0, 1.0);
+        for ann in &mut self.annotations {
+            if let Annotation::Shape(s) = ann
+                && s.id == id
+            {
+                if s.kind != kind
+                    || s.stroke_color != stroke_color
+                    || (s.stroke_width - sw).abs() > 1e-4
+                    || s.fill_color != fill_color
+                    || (s.opacity - op).abs() > 1e-4
+                {
+                    s.kind = kind;
+                    s.stroke_color = stroke_color;
+                    s.stroke_width = sw;
+                    s.fill_color = if kind.is_open() { None } else { fill_color };
+                    s.opacity = op;
+                    self.dirty = true;
+                }
+                return true;
+            }
+        }
+        false
+    }
+
+    pub fn delete_shape_annotation(&mut self, id: u64) -> bool {
+        if let Some(pos) = self.annotations.iter().position(|ann| match ann {
+            Annotation::Shape(s) => s.id == id,
+            _ => false,
+        }) {
+            self.annotations.remove(pos);
+            self.refresh_dirty_after_edit();
+            true
+        } else {
+            false
+        }
+    }
+
+    pub fn duplicate_shape_to_all_pages(
+        &mut self,
+        shape_id: u64,
+        next_overlay_id: &mut u64,
+    ) -> usize {
+        let Some(template) = self.shape_annotation(shape_id).cloned() else {
+            return 0;
+        };
+        let mut added = 0usize;
+        for &uid in &self.page_uids {
+            if uid == template.page_uid {
+                continue;
+            }
+            let new_id = *next_overlay_id;
+            *next_overlay_id = next_overlay_id.saturating_add(1);
+            let mut copy = template.clone();
+            copy.id = new_id;
+            copy.page_uid = uid;
+            self.annotations.push(Annotation::Shape(copy));
+            added += 1;
+        }
+        if added > 0 {
+            self.dirty = true;
+        }
+        added
+    }
+
     /// Update the pixel buffer of a `Paint`, `Image`, or `Highlight` annotation by its ID
     /// during an active eraser stroke.
     pub fn set_image_rgba(&mut self, id: u64, rgba: Arc<Vec<u8>>) -> bool {
@@ -786,7 +913,7 @@ impl PdfDoc {
                         true
                     }
                 }
-                Annotation::Text(_) | Annotation::EditedText(_) => true,
+                Annotation::Text(_) | Annotation::EditedText(_) | Annotation::Shape(_) => true,
             }
         });
 
@@ -834,6 +961,7 @@ impl PdfDoc {
         self.refresh_dirty_after_edit();
         Some(match removed {
             Annotation::Image(img) => RemovedOverlayId::Image(img.id),
+            Annotation::Shape(s) => RemovedOverlayId::Shape(s.id),
             Annotation::Paint(p) => RemovedOverlayId::Paint(p.id),
             Annotation::Highlight(h) => RemovedOverlayId::Highlight(h.id),
             Annotation::Text(_) | Annotation::EditedText(_) => RemovedOverlayId::Text,
@@ -1010,6 +1138,11 @@ impl PdfDoc {
                         img.id = *next_overlay_id;
                         *next_overlay_id = next_overlay_id.saturating_add(1);
                     }
+                    Annotation::Shape(s) => {
+                        s.page_uid = dup_uid;
+                        s.id = *next_overlay_id;
+                        *next_overlay_id = next_overlay_id.saturating_add(1);
+                    }
                     Annotation::Paint(p) => {
                         p.page_uid = dup_uid;
                         p.id = *next_overlay_id;
@@ -1138,6 +1271,33 @@ impl PdfDoc {
         extract_page_text_runs(&self.document, page_id, page_uid, geom.crop_box, geom.rotate)
     }
 
+    /// Lightweight check whether `page_index` references any font resource written by Lipi PDF
+    /// Editor (`LipiEditF_*`, `LipiNoteF_*`, or `LipiHelv`), indicating saved added/edited text.
+    pub fn page_has_lipi_text_resources(&self, page_index: usize) -> bool {
+        let Some(&page_id) = self.page_ids.get(page_index) else {
+            return false;
+        };
+        let Some(res_obj) = read_inherited_resources_obj(&self.document, page_id) else {
+            return false;
+        };
+        let Ok((_, res_resolved)) = self.document.dereference(&res_obj) else {
+            return false;
+        };
+        let Ok(res_dict) = res_resolved.as_dict() else {
+            return false;
+        };
+        let Ok(font_obj) = res_dict.get(b"Font") else {
+            return false;
+        };
+        let Ok((_, font_resolved)) = self.document.dereference(font_obj) else {
+            return false;
+        };
+        let Ok(font_dict) = font_resolved.as_dict() else {
+            return false;
+        };
+        font_dict.iter().any(|(name, _)| is_lipi_text_font_name(name))
+    }
+
     /// Insert or update an edited existing PDF text run (keeps re-editing idempotent even after Save).
     pub fn upsert_edited_text(&mut self, edit: EditedTextRun) {
         if let Some(existing) = self.annotations.iter_mut().find_map(|ann| match ann {
@@ -1257,6 +1417,7 @@ impl PdfDoc {
 #[derive(Clone, Copy, Debug)]
 pub enum RemovedOverlayId {
     Image(u64),
+    Shape(u64),
     Paint(u64),
     Highlight(u64),
     Text,
@@ -1311,6 +1472,12 @@ fn materialize_inherited_page_attrs(doc: &mut Document, page_id: ObjectId) -> Re
         );
     }
     Ok(())
+}
+
+/// Returns `true` for font resource names generated by Lipi PDF Editor when saving added or
+/// edited text (`LipiEditF_*`, `LipiNoteF_*`, or `LipiHelv`).
+pub fn is_lipi_text_font_name(name: &[u8]) -> bool {
+    name.starts_with(b"LipiEditF_") || name.starts_with(b"LipiNoteF_") || name == b"LipiHelv"
 }
 
 fn read_inherited_resources_obj(doc: &Document, start_id: ObjectId) -> Option<Object> {
@@ -1904,6 +2071,29 @@ fn bake_annotations(
                     ));
                     ops.push(Operation::new("Do", vec![Object::Name(img_name.into_bytes())]));
                     ops.push(Operation::new("Q", vec![]));
+                }
+                Annotation::Shape(s) => {
+                    let opacity = s.opacity.clamp(0.0, 1.0);
+                    if opacity <= 0.001 {
+                        continue;
+                    }
+                    let gs_name = if opacity < 0.999 {
+                        let name = format!("LipiShpGS_{page_index}_{ann_idx}_{}", doc.max_id);
+                        let mut gs_dict = Dictionary::new();
+                        gs_dict.set("Type", Object::Name(b"ExtGState".to_vec()));
+                        gs_dict.set("ca", Object::Real(f64::from(opacity)));
+                        gs_dict.set("CA", Object::Real(f64::from(opacity)));
+                        let gs_id = doc.add_object(gs_dict);
+                        doc.add_graphics_state(page_id, name.as_bytes(), gs_id)
+                            .map_err(|e| format!("Failed to add shape graphics state: {e}"))?;
+                        Some(name)
+                    } else {
+                        None
+                    };
+                    let shape_ops = build_shape_pdf_ops(s, gs_name.as_deref(), |sx, sy| {
+                        geom.display_point_to_pdf(sx, sy)
+                    });
+                    ops.extend(shape_ops);
                 }
                 Annotation::Paint(p) => {
                     if p.rgba_unmultiplied.chunks_exact(4).all(|px| px[3] == 0) {
@@ -3425,5 +3615,79 @@ mod tests {
         let saved = doc.build_baked_pdf_bytes(false).expect("bake blank pdf");
         let hayro_pdf = hayro::hayro_syntax::Pdf::new(Arc::new(saved)).expect("hayro open");
         assert_eq!(hayro_pdf.pages().len(), 1);
+    }
+
+    #[test]
+    fn shape_annotation_saves_and_renders_vector_pdf() {
+        let mut doc = PdfDoc::from_bytes(make_test_pdf(1), None).expect("open 1-page pdf");
+        let uid = doc.page_uid_at(0).unwrap();
+        doc.add_annotation(Annotation::Shape(ShapeAnnotation {
+            id: 55,
+            page_uid: uid,
+            kind: ShapeKind::Rectangle,
+            rect: [100.0, 100.0, 120.0, 80.0],
+            rotation_deg: 0.0,
+            stroke_color: [0, 0, 200],
+            stroke_width: 3.0,
+            fill_color: Some([255, 60, 60]),
+            opacity: 1.0,
+            flip_y: false,
+        }));
+        assert!(doc.set_shape_rotation(55, 0.0));
+        let bytes = doc.build_baked_pdf_bytes(false).expect("bake shape pdf");
+        let hayro_pdf = hayro::hayro_syntax::Pdf::new(Arc::new(bytes)).expect("hayro open");
+        let page = hayro_pdf.pages().get(0).unwrap();
+        let pixmap = hayro::render(
+            page,
+            &hayro::RenderCache::new(),
+            &hayro::hayro_interpret::InterpreterSettings::default(),
+            &hayro::RenderSettings::default(),
+            &hayro::PixmapSettings {
+                x_scale: 1.0,
+                y_scale: 1.0,
+                bg_color: hayro::vello_cpu::color::palette::css::WHITE,
+            },
+        );
+        let center_px = pixmap.sample(160, 140);
+        assert!(
+            center_px.r > 200 && center_px.g < 100 && center_px.b < 100,
+            "filled rectangle center should be RED, got {center_px:?}"
+        );
+        let border_px = pixmap.sample(160, 100);
+        assert!(
+            border_px.b > 150,
+            "rectangle border should be BLUE, got {border_px:?}"
+        );
+    }
+
+    #[test]
+    fn page_has_lipi_text_resources_detects_saved_lipi_text() {
+        assert!(is_lipi_text_font_name(b"LipiEditF_0_0_12"));
+        assert!(is_lipi_text_font_name(b"LipiNoteF_1_2_99"));
+        assert!(is_lipi_text_font_name(b"LipiHelv"));
+        assert!(!is_lipi_text_font_name(b"F1"));
+        assert!(!is_lipi_text_font_name(b"Helvetica"));
+        assert!(!is_lipi_text_font_name(b"LipiIm_0_0_5"));
+
+        let mut plain = PdfDoc::new_blank((595.0, 842.0)).expect("create blank");
+        assert!(!plain.page_has_lipi_text_resources(0));
+
+        let uid = plain.page_uid_at(0).unwrap();
+        plain.add_annotation(Annotation::Text(TextAnnotation {
+            page_uid: uid,
+            x: 72.0,
+            y: 72.0,
+            text: "Hello Lipi".to_string(),
+            font_size: 14.0,
+            color: [20, 20, 20],
+            style: TextFormatStyle::default(),
+            font_path: None,
+            font_face_index: 0,
+            box_width: None,
+        }));
+        let saved_bytes = plain.build_baked_pdf_bytes(false).expect("bake text pdf");
+        let reopened =
+            PdfDoc::from_bytes(saved_bytes, None).expect("reopen saved pdf with added text");
+        assert!(reopened.page_has_lipi_text_resources(0));
     }
 }

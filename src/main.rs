@@ -9,6 +9,7 @@ mod pdf_doc;
 mod pdf_text_edit;
 mod print_dialog;
 mod renderer;
+mod shapes;
 mod signature;
 mod text_format;
 mod updater;

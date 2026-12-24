@@ -26,6 +26,7 @@ use crate::image_adjust_ui::{
 use crate::pdf_doc::{
     Annotation, HighlightAnnotation, HighlightMask, ImageAnnotation, ImageBlendMode,
     OpenPdfResult, PaintAnnotation, PdfDoc, RemovedOverlayId, TextAnnotation,
+    is_lipi_text_font_name,
 };
 use crate::pdf_text_edit::{EditedTextRun, PageTextKind, PdfTextRun};
 use crate::print_dialog::{
@@ -33,6 +34,7 @@ use crate::print_dialog::{
     spawn_print_job,
 };
 use crate::renderer::PdfRenderer;
+use crate::shapes::{ShapeAnnotation, ShapeKind, paint_shape_icon, paint_shape_on_canvas};
 use crate::signature::{
     DigitalSignatureInfo, SignatureStatus, TrustStore, format_fingerprint_colons,
 };
@@ -87,6 +89,7 @@ enum ToolMode {
     AddText,
     Highlight,
     InsertImage,
+    AddShape,
     ColorBrush,
     CloneBrush,
     Eraser,
@@ -100,6 +103,7 @@ impl ToolMode {
             Self::AddText => "Add Text",
             Self::Highlight => "Highlight",
             Self::InsertImage => "Insert Image",
+            Self::AddShape => "Add Shape",
             Self::ColorBrush => "Color Brush",
             Self::CloneBrush => "Clone Brush",
             Self::Eraser => "Eraser",
@@ -367,6 +371,8 @@ struct ParkedDocument {
     next_overlay_id: u64,
     selected_image_id: Option<u64>,
     image_drag: Option<ImageDragState>,
+    selected_shape_id: Option<u64>,
+    shape_drag: Option<ImageDragState>,
     last_visible_page_rect_pt: Option<egui::Rect>,
     brush_picking_color: bool,
     clone_source_pt: Option<egui::Pos2>,
@@ -437,6 +443,9 @@ pub struct LipiApp {
     text_picking_color: Option<TextColorPickTarget>,
     text_color_modal: Option<TextColorModal>,
     last_editor_screen_rect: Option<egui::Rect>,
+    /// Prevents the mouse-release `clicked()` event of an outside-click that commits a non-empty
+    /// Add Text box from immediately spawning a brand-new text box on the next frame.
+    suppress_add_text_click: bool,
 
     // Edit Text & Font Manager state
     font_index: Option<FontIndex>,
@@ -459,6 +468,16 @@ pub struct LipiApp {
     image_drag: Option<ImageDragState>,
     /// Visible rect of the current PDF page in unscaled page points (used to fit pasted images).
     last_visible_page_rect_pt: Option<egui::Rect>,
+
+    // Add Shape & transform state
+    active_shape_kind: ShapeKind,
+    default_shape_stroke_color: [u8; 3],
+    default_shape_stroke_width: f32,
+    default_shape_fill_enabled: bool,
+    default_shape_fill_color: [u8; 3],
+    default_shape_opacity: f32,
+    selected_shape_id: Option<u64>,
+    shape_drag: Option<ImageDragState>,
 
     // Color Brush tool state
     brush_color: [u8; 4],
@@ -560,6 +579,7 @@ impl LipiApp {
             text_picking_color: None,
             text_color_modal: None,
             last_editor_screen_rect: None,
+            suppress_add_text_click: false,
             font_index: None,
             loaded_egui_fonts: HashMap::new(),
             page_text_cache: None,
@@ -575,6 +595,14 @@ impl LipiApp {
             selected_image_id: None,
             image_drag: None,
             last_visible_page_rect_pt: None,
+            active_shape_kind: ShapeKind::Rectangle,
+            default_shape_stroke_color: [24, 24, 28],
+            default_shape_stroke_width: 2.0,
+            default_shape_fill_enabled: false,
+            default_shape_fill_color: [255, 235, 59],
+            default_shape_opacity: 1.0,
+            selected_shape_id: None,
+            shape_drag: None,
             brush_color: [24, 24, 28, 255],
             brush_size: 14.0,
             brush_smoothness: 0.35,
@@ -927,6 +955,12 @@ impl LipiApp {
                                 self.active_adjustment = None;
                             }
                         }
+                        RemovedOverlayId::Shape(id) => {
+                            if self.selected_shape_id == Some(id) {
+                                self.selected_shape_id = None;
+                                self.shape_drag = None;
+                            }
+                        }
                         RemovedOverlayId::Paint(id) => {
                             self.paint_textures.remove(&id);
                         }
@@ -1071,6 +1105,8 @@ impl LipiApp {
             next_overlay_id: std::mem::replace(&mut self.next_overlay_id, 1),
             selected_image_id: self.selected_image_id.take(),
             image_drag: self.image_drag.take(),
+            selected_shape_id: self.selected_shape_id.take(),
+            shape_drag: self.shape_drag.take(),
             last_visible_page_rect_pt: self.last_visible_page_rect_pt.take(),
             brush_picking_color: std::mem::take(&mut self.brush_picking_color),
             clone_source_pt: self.clone_source_pt.take(),
@@ -1117,6 +1153,8 @@ impl LipiApp {
         self.next_overlay_id = parked.next_overlay_id;
         self.selected_image_id = parked.selected_image_id;
         self.image_drag = parked.image_drag;
+        self.selected_shape_id = parked.selected_shape_id;
+        self.shape_drag = parked.shape_drag;
         self.last_visible_page_rect_pt = parked.last_visible_page_rect_pt;
         self.brush_picking_color = parked.brush_picking_color;
         self.clone_source_pt = parked.clone_source_pt;
@@ -1216,6 +1254,8 @@ impl LipiApp {
             self.next_overlay_id = 1;
             self.selected_image_id = None;
             self.image_drag = None;
+            self.selected_shape_id = None;
+            self.shape_drag = None;
             self.last_visible_page_rect_pt = None;
             self.brush_picking_color = false;
             self.clone_source_pt = None;
@@ -1493,6 +1533,7 @@ impl LipiApp {
     fn cancel_active_text_edit(&mut self) {
         self.text_picking_color = None;
         self.last_editor_screen_rect = None;
+        self.suppress_add_text_click = false;
         if self.active_text_edit.take().is_some() {
             self.refresh_current_page_text_preview();
         }
@@ -1717,6 +1758,98 @@ impl LipiApp {
                     self.push_undo(page_uid, UndoEntry::RestorePage(snap));
                 }
                 self.set_status("Updated text annotation", false);
+            }
+        }
+    }
+
+    fn delete_active_text_edit(&mut self) {
+        self.text_picking_color = None;
+        self.last_editor_screen_rect = None;
+        self.suppress_add_text_click = false;
+        let Some(edit) = self.active_text_edit.take() else {
+            return;
+        };
+        let Some(page_uid) = self.doc.as_ref().and_then(|d| d.page_uid_at(self.current_page)) else {
+            return;
+        };
+        let pre_snap = self
+            .doc
+            .as_ref()
+            .map(|d| d.annotations_for_page(self.current_page));
+
+        match edit.target {
+            TextEditTarget::AddedTextNote {
+                page_uid: t_uid,
+                text_index_on_page,
+                ..
+            } => {
+                let mut removed_non_empty = !edit.draft_text.is_empty();
+                if let Some(doc) = self.doc.as_mut() {
+                    let mut seen = 0usize;
+                    let filtered: Vec<Annotation> = doc
+                        .annotations_for_page(self.current_page)
+                        .into_iter()
+                        .filter(|a| match a {
+                            Annotation::Text(t) => {
+                                let is_target = seen == text_index_on_page;
+                                seen += 1;
+                                if is_target && !t.text.is_empty() {
+                                    removed_non_empty = true;
+                                }
+                                !is_target
+                            }
+                            _ => true,
+                        })
+                        .collect();
+                    doc.replace_page_annotations(t_uid, filtered);
+                }
+                if removed_non_empty
+                    && let Some(snap) = pre_snap
+                {
+                    self.push_undo(page_uid, UndoEntry::RestorePage(snap));
+                }
+                self.refresh_current_page_text_preview();
+                self.set_status("Deleted text box", false);
+            }
+            TextEditTarget::ExistingPdfRun {
+                original,
+                existing_edit_id,
+                font_path,
+                font_face_index,
+                font_display_name,
+                ..
+            } => {
+                let id = existing_edit_id.unwrap_or_else(|| {
+                    let v = self.next_overlay_id;
+                    self.next_overlay_id = self.next_overlay_id.saturating_add(1);
+                    v
+                });
+                let font_size = edit.style.font_size.max(MIN_FONT_SIZE_PT);
+                let color_rgb = edit.style.color_rgb;
+                let mut style = edit.style;
+                style.font_size = font_size;
+                let deleted = EditedTextRun {
+                    id,
+                    page_uid,
+                    original,
+                    new_text: String::new(),
+                    font_path,
+                    font_face_index,
+                    font_display_name,
+                    font_size,
+                    color_rgb,
+                    style,
+                    box_width: edit.box_width_pt,
+                    offset_pt: edit.offset_pt,
+                };
+                if let Some(doc) = self.doc.as_mut() {
+                    doc.upsert_edited_text(deleted);
+                }
+                if let Some(snap) = pre_snap {
+                    self.push_undo(page_uid, UndoEntry::RestorePage(snap));
+                }
+                self.refresh_current_page_text_preview();
+                self.set_status("Deleted text (Undo or Revert to restore)", false);
             }
         }
     }
@@ -2094,6 +2227,8 @@ impl LipiApp {
                 self.image_based_notice = false;
                 self.selected_image_id = None;
                 self.image_drag = None;
+                self.selected_shape_id = None;
+                self.shape_drag = None;
                 self.drag_start_pt = None;
                 self.active_stroke = None;
                 self.active_eraser = None;
@@ -2118,6 +2253,40 @@ impl LipiApp {
 
     fn reset_zoom(&mut self) {
         self.zoom = 1.0;
+    }
+
+    fn delete_selected_shape(&mut self) {
+        let Some(shape_id) = self.selected_shape_id else {
+            return;
+        };
+        let Some(doc) = self.doc.as_mut() else {
+            return;
+        };
+        let page_uid = doc.page_uid_at(self.current_page);
+        let pre_snapshot = page_uid.map(|_| doc.annotations_for_page(self.current_page));
+        if doc.delete_shape_annotation(shape_id) {
+            if let (Some(uid), Some(snap)) = (page_uid, pre_snapshot) {
+                self.push_undo(uid, UndoEntry::RestorePage(snap));
+            }
+            self.selected_shape_id = None;
+            self.shape_drag = None;
+            self.set_status("Deleted shape", false);
+        }
+    }
+
+    fn apply_selected_shape_to_all_pages(&mut self) {
+        let Some(shape_id) = self.selected_shape_id else {
+            return;
+        };
+        let Some(doc) = self.doc.as_mut() else {
+            return;
+        };
+        let added = doc.duplicate_shape_to_all_pages(shape_id, &mut self.next_overlay_id);
+        if added > 0 {
+            self.set_status(format!("Copied shape to {added} other page(s)"), false);
+        } else {
+            self.set_status("Document has only one page", false);
+        }
     }
 
     fn delete_selected_image(&mut self) {
@@ -2367,6 +2536,7 @@ impl LipiApp {
             Ok(page_uid) => {
                 self.clear_overlay_caches();
                 self.image_drag = None;
+                self.shape_drag = None;
                 self.clone_source_pt = None;
                 if let Some(uid) = page_uid {
                     self.page_undo.remove(&uid);
@@ -2389,6 +2559,7 @@ impl LipiApp {
             Ok(()) => {
                 self.clear_overlay_caches();
                 self.image_drag = None;
+                self.shape_drag = None;
                 self.clone_source_pt = None;
                 self.page_undo.clear();
                 self.sync_renderer_from_doc();
@@ -2593,6 +2764,10 @@ impl LipiApp {
                 self.selected_image_id = None;
                 self.image_drag = None;
                 self.set_status("Unselected image", false);
+            } else if self.selected_shape_id.is_some() {
+                self.selected_shape_id = None;
+                self.shape_drag = None;
+                self.set_status("Unselected shape", false);
             }
         }
         if dec_brush || inc_brush {
@@ -2613,17 +2788,27 @@ impl LipiApp {
                 _ => {}
             }
         }
-        if delete_key && self.selected_image_id.is_some() && self.active_adjustment.is_none() {
-            self.delete_selected_image();
+        if delete_key && self.active_adjustment.is_none() {
+            if self.selected_image_id.is_some() {
+                self.delete_selected_image();
+            } else if self.selected_shape_id.is_some() {
+                self.delete_selected_shape();
+            }
         }
-        if (nudge_dx != 0.0 || nudge_dy != 0.0)
-            && self.active_adjustment.is_none()
-            && let Some(img_id) = self.selected_image_id
-            && let Some(doc) = self.doc.as_mut()
-            && let Some(img) = doc.image_annotation(img_id)
-        {
-            let [x, y, w, h] = img.rect;
-            doc.set_image_rect(img_id, [x + nudge_dx, y + nudge_dy, w, h]);
+        if (nudge_dx != 0.0 || nudge_dy != 0.0) && self.active_adjustment.is_none() {
+            if let Some(img_id) = self.selected_image_id
+                && let Some(doc) = self.doc.as_mut()
+                && let Some(img) = doc.image_annotation(img_id)
+            {
+                let [x, y, w, h] = img.rect;
+                doc.set_image_rect(img_id, [x + nudge_dx, y + nudge_dy, w, h]);
+            } else if let Some(shape_id) = self.selected_shape_id
+                && let Some(doc) = self.doc.as_mut()
+                && let Some(s) = doc.shape_annotation(shape_id)
+            {
+                let [x, y, w, h] = s.rect;
+                doc.set_shape_rect(shape_id, [x + nudge_dx, y + nudge_dy, w, h]);
+            }
         }
         if esc {
             if self.show_about_modal {
@@ -2647,6 +2832,8 @@ impl LipiApp {
                 self.drag_start_pt = None;
                 self.image_drag = None;
                 self.selected_image_id = None;
+                self.shape_drag = None;
+                self.selected_shape_id = None;
                 self.brush_picking_color = false;
                 self.clone_picking_source = false;
                 self.active_stroke = None;
@@ -2924,6 +3111,7 @@ impl LipiApp {
                                     (ToolMode::AddText, IconKind::AddText),
                                     (ToolMode::Highlight, IconKind::Highlight),
                                     (ToolMode::InsertImage, IconKind::InsertImage),
+                                    (ToolMode::AddShape, IconKind::AddShape),
                                     (ToolMode::ColorBrush, IconKind::ColorBrush),
                                     (ToolMode::CloneBrush, IconKind::CloneBrush),
                                     (ToolMode::Eraser, IconKind::Eraser),
@@ -2953,6 +3141,8 @@ impl LipiApp {
                                                 self.cancel_active_adjustment();
                                             }
                                             self.selected_image_id = None;
+                                            self.selected_shape_id = None;
+                                            self.shape_drag = None;
                                         }
                                         if mode == ToolMode::EditText && has_doc {
                                             self.ensure_font_index();
@@ -3274,6 +3464,9 @@ impl LipiApp {
                     )
                 })
         });
+        let selected_shape_info = self
+            .selected_shape_id
+            .and_then(|id| self.doc.as_ref().and_then(|d| d.shape_annotation(id)).cloned());
 
         let context_frame = egui::Frame::new()
             .fill(palette.context_bg)
@@ -3524,10 +3717,181 @@ impl LipiApp {
                                 return;
                             }
 
+                            if let Some(mut shape) = selected_shape_info
+                                && self.tool == ToolMode::Select
+                            {
+                                let shape_id = shape.id;
+                                let mut style_changed = false;
+                                let mut rect_changed = false;
+                                let mut rot_changed = false;
+
+                                if let Some(new_kind) = render_shape_gallery_button(
+                                    ui,
+                                    "selected_shape_gallery",
+                                    shape.kind,
+                                    self.is_dark_mode,
+                                ) {
+                                    shape.kind = new_kind;
+                                    self.active_shape_kind = new_kind;
+                                    style_changed = true;
+                                }
+
+                                ui.separator();
+                                ui.label("Stroke:");
+                                let mut s_col = egui::Color32::from_rgb(
+                                    shape.stroke_color[0],
+                                    shape.stroke_color[1],
+                                    shape.stroke_color[2],
+                                );
+                                if ui.color_edit_button_srgba(&mut s_col).changed() {
+                                    shape.stroke_color = [s_col.r(), s_col.g(), s_col.b()];
+                                    self.default_shape_stroke_color = shape.stroke_color;
+                                    style_changed = true;
+                                }
+                                if ui
+                                    .add(
+                                        egui::DragValue::new(&mut shape.stroke_width)
+                                            .range(0.5..=24.0)
+                                            .speed(0.25)
+                                            .max_decimals(1)
+                                            .suffix(" pt"),
+                                    )
+                                    .on_hover_text("Outline thickness")
+                                    .changed()
+                                {
+                                    self.default_shape_stroke_width = shape.stroke_width;
+                                    style_changed = true;
+                                }
+
+                                if !shape.kind.is_open() {
+                                    let mut has_fill = shape.fill_color.is_some();
+                                    if ui.checkbox(&mut has_fill, "Fill").changed() {
+                                        shape.fill_color = if has_fill {
+                                            Some(self.default_shape_fill_color)
+                                        } else {
+                                            None
+                                        };
+                                        self.default_shape_fill_enabled = has_fill;
+                                        style_changed = true;
+                                    }
+                                    if let Some(fill_rgb) = shape.fill_color.as_mut() {
+                                        let mut f_col = egui::Color32::from_rgb(
+                                            fill_rgb[0],
+                                            fill_rgb[1],
+                                            fill_rgb[2],
+                                        );
+                                        if ui.color_edit_button_srgba(&mut f_col).changed() {
+                                            *fill_rgb = [f_col.r(), f_col.g(), f_col.b()];
+                                            self.default_shape_fill_color = *fill_rgb;
+                                            style_changed = true;
+                                        }
+                                    }
+                                }
+
+                                ui.separator();
+                                ui.label("W");
+                                rect_changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut shape.rect[2])
+                                            .range(MIN_IMAGE_PT..=5000.0)
+                                            .speed(1.0)
+                                            .suffix(" pt"),
+                                    )
+                                    .changed();
+                                ui.label("H");
+                                rect_changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut shape.rect[3])
+                                            .range(MIN_IMAGE_PT..=5000.0)
+                                            .speed(1.0)
+                                            .suffix(" pt"),
+                                    )
+                                    .changed();
+
+                                ui.label("Rot:");
+                                rot_changed |= ui
+                                    .add(
+                                        egui::DragValue::new(&mut shape.rotation_deg)
+                                            .speed(0.5)
+                                            .max_decimals(1)
+                                            .suffix("°"),
+                                    )
+                                    .changed();
+                                if ui.small_button("⟲ 90°").clicked() {
+                                    shape.rotation_deg -= 90.0;
+                                    rot_changed = true;
+                                }
+                                if ui.small_button("⟳ 90°").clicked() {
+                                    shape.rotation_deg += 90.0;
+                                    rot_changed = true;
+                                }
+                                let norm_rot = shape.rotation_deg.rem_euclid(360.0);
+                                if norm_rot > 0.05
+                                    && (360.0 - norm_rot) > 0.05
+                                    && ui.small_button("0°").clicked()
+                                {
+                                    shape.rotation_deg = 0.0;
+                                    rot_changed = true;
+                                }
+
+                                ui.separator();
+                                let mut op_pct = shape.opacity * 100.0;
+                                if ui
+                                    .add(
+                                        egui::Slider::new(&mut op_pct, 0.0..=100.0)
+                                            .suffix("%")
+                                            .fixed_decimals(0),
+                                    )
+                                    .on_hover_text("Shape opacity")
+                                    .changed()
+                                {
+                                    shape.opacity = (op_pct / 100.0).clamp(0.0, 1.0);
+                                    self.default_shape_opacity = shape.opacity;
+                                    style_changed = true;
+                                }
+
+                                ui.separator();
+                                if ui.button("Copy to All Pages").clicked() {
+                                    self.apply_selected_shape_to_all_pages();
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new("Delete Shape")
+                                                .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(egui::Color32::from_rgb(165, 42, 42)),
+                                    )
+                                    .clicked()
+                                {
+                                    self.delete_selected_shape();
+                                }
+
+                                if let Some(doc) = self.doc.as_mut() {
+                                    if rect_changed {
+                                        doc.set_shape_rect(shape_id, shape.rect);
+                                    }
+                                    if rot_changed {
+                                        doc.set_shape_rotation(shape_id, shape.rotation_deg);
+                                    }
+                                    if style_changed {
+                                        doc.update_shape_style(
+                                            shape_id,
+                                            shape.kind,
+                                            shape.stroke_color,
+                                            shape.stroke_width,
+                                            shape.fill_color,
+                                            shape.opacity,
+                                        );
+                                    }
+                                }
+                                return;
+                            }
+
                             match self.tool {
                                 ToolMode::Select => {
                                     ui.weak(
-                                        "Click an inserted image to move, resize, rotate, or blend it · Ctrl+Wheel zooms · Enter unselects · [ / ] resizes brushes.",
+                                        "Click an image to move/resize/rotate/blend, or click added/edited text to edit it · Ctrl+Wheel zooms · [ / ] resizes brushes.",
                                     );
                                 }
                                 ToolMode::EditText => {
@@ -3541,6 +3905,7 @@ impl LipiApp {
                                         )> = None;
                                         let mut start_color_pick: Option<TextColorPickTarget> =
                                             None;
+                                        let mut delete = false;
                                         let mut apply = false;
                                         let mut revert = false;
                                         let mut cancel = false;
@@ -3582,6 +3947,19 @@ impl LipiApp {
                                             open_color_modal = res.open_color_modal;
                                             start_color_pick = res.start_color_pick;
                                             ui.separator();
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("Delete")
+                                                            .color(egui::Color32::WHITE),
+                                                    )
+                                                    .fill(egui::Color32::from_rgb(165, 42, 42)),
+                                                )
+                                                .on_hover_text("Delete the selected text")
+                                                .clicked()
+                                            {
+                                                delete = true;
+                                            }
                                             ui.weak(font_label).on_hover_text(
                                                 "Resolved font source · Ctrl+Enter applies · Esc cancels",
                                             );
@@ -3619,7 +3997,9 @@ impl LipiApp {
                                         if let Some(target) = start_color_pick {
                                             self.start_text_color_pick(target);
                                         }
-                                        if apply {
+                                        if delete {
+                                            self.delete_active_text_edit();
+                                        } else if apply {
                                             self.commit_active_text_edit();
                                         } else if revert {
                                             self.revert_active_text_edit();
@@ -3686,6 +4066,7 @@ impl LipiApp {
                                         )> = None;
                                         let mut start_color_pick: Option<TextColorPickTarget> =
                                             None;
+                                        let mut delete = false;
                                         let mut apply = false;
                                         let mut cancel = false;
                                         if let Some(edit) = self.active_text_edit.as_mut() {
@@ -3703,6 +4084,22 @@ impl LipiApp {
                                             open_color_modal = res.open_color_modal;
                                             start_color_pick = res.start_color_pick;
                                             ui.separator();
+                                            if ui
+                                                .add(
+                                                    egui::Button::new(
+                                                        egui::RichText::new("Delete")
+                                                            .color(egui::Color32::WHITE),
+                                                    )
+                                                    .fill(egui::Color32::from_rgb(165, 42, 42)),
+                                                )
+                                                .on_hover_text("Delete this text box")
+                                                .clicked()
+                                            {
+                                                delete = true;
+                                            }
+                                            ui.weak("Added Text").on_hover_text(
+                                                "Ctrl+Enter applies · Esc cancels",
+                                            );
                                             if ui
                                                 .add(
                                                     egui::Button::new(
@@ -3733,7 +4130,9 @@ impl LipiApp {
                                         if let Some(target) = start_color_pick {
                                             self.start_text_color_pick(target);
                                         }
-                                        if apply {
+                                        if delete {
+                                            self.delete_active_text_edit();
+                                        } else if apply {
                                             self.commit_active_text_edit();
                                         } else if cancel {
                                             self.cancel_active_text_edit();
@@ -3831,6 +4230,67 @@ impl LipiApp {
                                     } else {
                                         ui.weak("Select a PNG or JPG image to place on the page.");
                                     }
+                                }
+                                ToolMode::AddShape => {
+                                    if let Some(new_kind) = render_shape_gallery_button(
+                                        ui,
+                                        "add_shape_gallery",
+                                        self.active_shape_kind,
+                                        self.is_dark_mode,
+                                    ) {
+                                        self.active_shape_kind = new_kind;
+                                    }
+
+                                    ui.separator();
+                                    ui.label("Stroke:");
+                                    let mut s_col = egui::Color32::from_rgb(
+                                        self.default_shape_stroke_color[0],
+                                        self.default_shape_stroke_color[1],
+                                        self.default_shape_stroke_color[2],
+                                    );
+                                    if ui.color_edit_button_srgba(&mut s_col).changed() {
+                                        self.default_shape_stroke_color =
+                                            [s_col.r(), s_col.g(), s_col.b()];
+                                    }
+                                    ui.add(
+                                        egui::DragValue::new(&mut self.default_shape_stroke_width)
+                                            .range(0.5..=24.0)
+                                            .speed(0.25)
+                                            .max_decimals(1)
+                                            .suffix(" pt"),
+                                    )
+                                    .on_hover_text("Outline thickness");
+
+                                    if !self.active_shape_kind.is_open() {
+                                        ui.checkbox(&mut self.default_shape_fill_enabled, "Fill");
+                                        if self.default_shape_fill_enabled {
+                                            let mut f_col = egui::Color32::from_rgb(
+                                                self.default_shape_fill_color[0],
+                                                self.default_shape_fill_color[1],
+                                                self.default_shape_fill_color[2],
+                                            );
+                                            if ui.color_edit_button_srgba(&mut f_col).changed() {
+                                                self.default_shape_fill_color =
+                                                    [f_col.r(), f_col.g(), f_col.b()];
+                                            }
+                                        }
+                                    }
+
+                                    ui.separator();
+                                    ui.label("Opacity:");
+                                    let mut op_pct = self.default_shape_opacity * 100.0;
+                                    if ui
+                                        .add(
+                                            egui::Slider::new(&mut op_pct, 0.0..=100.0)
+                                                .suffix("%")
+                                                .fixed_decimals(0),
+                                        )
+                                        .changed()
+                                    {
+                                        self.default_shape_opacity =
+                                            (op_pct / 100.0).clamp(0.0, 1.0);
+                                    }
+                                    ui.weak("Drag on the page to draw (Shift locks proportion).");
                                 }
                                 ToolMode::ColorBrush => {
                                     ui.label("Color:");
@@ -4813,6 +5273,19 @@ impl LipiApp {
                             shift_held,
                         );
                     }
+                    if let Some(sel_id) = self.selected_shape_id
+                        && let Some(Annotation::Shape(sel_shape)) = page_anns
+                            .iter()
+                            .find(|a| matches!(a, Annotation::Shape(s) if s.id == sel_id))
+                    {
+                        let shift_held = ctx.input(|i| i.modifiers.shift);
+                        self.paint_shape_selection_overlay(
+                            &painter,
+                            page_origin,
+                            sel_shape,
+                            shift_held,
+                        );
+                    }
 
                     self.handle_page_interaction(
                         &ctx,
@@ -5193,6 +5666,9 @@ impl LipiApp {
                     }
                 }
             }
+            Annotation::Shape(s) => {
+                paint_shape_on_canvas(painter, page_origin, zoom, s, 1.0);
+            }
             Annotation::Paint(p) => {
                 let rect = egui::Rect::from_min_size(
                     page_origin + egui::vec2(p.rect[0] * zoom, p.rect[1] * zoom),
@@ -5212,6 +5688,112 @@ impl LipiApp {
                 painter.image(tex.id(), rect, uv, egui::Color32::WHITE);
             }
         }
+    }
+
+    fn paint_shape_selection_overlay(
+        &self,
+        painter: &egui::Painter,
+        page_origin: egui::Pos2,
+        shape: &ShapeAnnotation,
+        shift_held: bool,
+    ) {
+        let shape_rect = self.image_screen_rect(page_origin, shape.rect);
+        let center = shape_rect.center();
+        let size = shape_rect.size();
+        let rot = shape.rotation_deg;
+        let accent = egui::Color32::from_rgb(41, 145, 255);
+
+        let corners = rotated_rect_corners(center, size, rot);
+        painter.add(egui::Shape::closed_line(
+            corners.to_vec(),
+            egui::Stroke::new(1.5, accent),
+        ));
+
+        for handle in ResizeHandle::ALL {
+            let h_center = rotated_handle_pos(center, size, rot, handle);
+            let h_rect = egui::Rect::from_center_size(
+                h_center,
+                egui::vec2(HANDLE_HALF_PX * 2.0, HANDLE_HALF_PX * 2.0),
+            );
+            painter.rect_filled(h_rect, egui::CornerRadius::same(1), egui::Color32::WHITE);
+            painter.rect_stroke(
+                h_rect,
+                egui::CornerRadius::same(1),
+                egui::Stroke::new(1.5, accent),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let del_center = delete_button_center(center, size, rot);
+        painter.circle_filled(
+            del_center,
+            DELETE_BTN_RADIUS_PX,
+            egui::Color32::from_rgb(205, 55, 55),
+        );
+        painter.circle_stroke(
+            del_center,
+            DELETE_BTN_RADIUS_PX,
+            egui::Stroke::new(1.0, egui::Color32::WHITE),
+        );
+        painter.text(
+            del_center,
+            egui::Align2::CENTER_CENTER,
+            "×",
+            egui::FontId::proportional(13.0),
+            egui::Color32::WHITE,
+        );
+
+        let norm_rot = rot.rem_euclid(360.0);
+        let is_rotating = matches!(
+            self.shape_drag,
+            Some(ImageDragState {
+                action: ImageDragAction::Rotate { .. },
+                ..
+            })
+        );
+        let badge_text = if is_rotating && shift_held {
+            format!("{norm_rot:.0}°  [Snap 15°]")
+        } else if is_rotating {
+            format!("{norm_rot:.1}°  [Shift: Snap 15°]")
+        } else if norm_rot > 0.05 && (360.0 - norm_rot) > 0.05 {
+            format!(
+                "{} · {:.0} × {:.0} pt · {norm_rot:.1}°",
+                shape.kind.label(),
+                shape.rect[2],
+                shape.rect[3]
+            )
+        } else {
+            format!(
+                "{} · {:.0} × {:.0} pt",
+                shape.kind.label(),
+                shape.rect[2],
+                shape.rect[3]
+            )
+        };
+        let aabb = rotated_rect_aabb(center, size, rot);
+        let badge_y = if del_center.y > aabb.center().y {
+            aabb.top() - 16.0
+        } else {
+            aabb.bottom() + 16.0
+        };
+        let badge_pos = egui::pos2(aabb.center().x, badge_y);
+        let galley = painter.layout_no_wrap(
+            badge_text,
+            egui::FontId::proportional(11.0),
+            egui::Color32::WHITE,
+        );
+        let bg_rect =
+            egui::Rect::from_center_size(badge_pos, galley.size() + egui::vec2(10.0, 4.0));
+        painter.rect_filled(
+            bg_rect,
+            egui::CornerRadius::same(3),
+            egui::Color32::from_black_alpha(190),
+        );
+        painter.galley(
+            bg_rect.min + egui::vec2(5.0, 2.0),
+            galley,
+            egui::Color32::WHITE,
+        );
     }
 
     fn paint_image_selection_overlay(
@@ -5429,6 +6011,15 @@ impl LipiApp {
                     .contains(pos)
                 });
                 if !inside_editor {
+                    let suppress = self.active_text_edit.as_ref().is_some_and(|e| {
+                        should_suppress_click_after_commit(
+                            self.tool == ToolMode::AddText,
+                            &e.draft_text,
+                        )
+                    });
+                    if suppress {
+                        self.suppress_add_text_click = true;
+                    }
                     self.commit_active_text_edit();
                     return;
                 }
@@ -5439,6 +6030,7 @@ impl LipiApp {
             ToolMode::Select => {
                 self.handle_select_and_image_transform(
                     ctx,
+                    painter,
                     pointer_in_canvas,
                     page_origin,
                     base_size,
@@ -5457,12 +6049,81 @@ impl LipiApp {
                 );
             }
             ToolMode::AddText => {
+                if self.suppress_add_text_click {
+                    if response.clicked() {
+                        self.suppress_add_text_click = false;
+                        return;
+                    }
+                    if !ctx.input(|i| i.pointer.primary_down() || i.pointer.primary_released()) {
+                        self.suppress_add_text_click = false;
+                    }
+                }
                 let editing_note = matches!(
                     self.active_text_edit.as_ref().map(|e| &e.target),
                     Some(TextEditTarget::AddedTextNote { .. })
                 );
+                let hover_pt = if !editing_note {
+                    response.hover_pos().map(&to_page_pt_unclamped)
+                } else {
+                    None
+                };
+                let clicked_pt = if !editing_note && response.clicked() {
+                    response.interact_pointer_pos().map(&to_page_pt_unclamped)
+                } else {
+                    None
+                };
+                let live_hover_hit = hover_pt.and_then(|p| find_lipi_text_hit(page_anns, p));
+                let saved_hover_run = if live_hover_hit.is_none() {
+                    hover_pt.and_then(|p| self.saved_lipi_run_hit_at(p))
+                } else {
+                    None
+                };
+                let hovering_existing = live_hover_hit.is_some() || saved_hover_run.is_some();
+
+                if let Some(hit) = &live_hover_hit {
+                    ctx.set_cursor_icon(egui::CursorIcon::Text);
+                    let screen_rect = self.image_screen_rect(page_origin, rect_to_array(hit.rect()));
+                    let color = match hit {
+                        LipiTextHit::AddedNote { .. } => egui::Color32::from_rgb(230, 145, 35),
+                        LipiTextHit::EditedRun { .. } => egui::Color32::from_rgb(40, 165, 85),
+                    };
+                    painter.rect_stroke(
+                        screen_rect.expand(1.5),
+                        egui::CornerRadius::same(2),
+                        egui::Stroke::new(1.2, color),
+                        egui::StrokeKind::Outside,
+                    );
+                } else if let Some(run) = &saved_hover_run {
+                    ctx.set_cursor_icon(egui::CursorIcon::Text);
+                    let screen_rect = self.image_screen_rect(page_origin, run.display_bbox);
+                    let color = if run.font_res_name.starts_with(b"LipiEditF_") {
+                        egui::Color32::from_rgb(40, 165, 85)
+                    } else {
+                        egui::Color32::from_rgb(230, 145, 35)
+                    };
+                    painter.rect_stroke(
+                        screen_rect.expand(1.5),
+                        egui::CornerRadius::same(2),
+                        egui::Stroke::new(1.2, color),
+                        egui::StrokeKind::Outside,
+                    );
+                }
+
+                if let Some(cp) = clicked_pt {
+                    if let Some(hit) = find_lipi_text_hit(page_anns, cp) {
+                        self.open_lipi_text_hit(ctx, hit);
+                        return;
+                    }
+                    if let Some(run) = self.saved_lipi_run_hit_at(cp) {
+                        self.activate_edit_text_mode();
+                        self.open_editor_for_run(ctx, run, None);
+                        return;
+                    }
+                }
+
                 if let Some(hover) = response.hover_pos()
                     && !editing_note
+                    && !hovering_existing
                 {
                     ctx.set_cursor_icon(egui::CursorIcon::Text);
                     if !self.text_draft.trim().is_empty() {
@@ -5718,6 +6379,110 @@ impl LipiApp {
                         let target_h = target_w * aspect;
                         self.place_pending_image([pt.x, pt.y, target_w, target_h]);
                     }
+                }
+            }
+            ToolMode::AddShape => {
+                if response.hovered() {
+                    ctx.set_cursor_icon(egui::CursorIcon::Crosshair);
+                }
+                if response.drag_started()
+                    && let Some(pos) = response.interact_pointer_pos()
+                {
+                    self.drag_start_pt = Some(to_page_pt_clamped(pos));
+                }
+
+                let shift_held = ctx.input(|i| i.modifiers.shift);
+                let shape_kind = self.active_shape_kind;
+                let build_drag_shape = |start: egui::Pos2, end: egui::Pos2| -> ([f32; 4], bool) {
+                    let dx = end.x - start.x;
+                    let dy = end.y - start.y;
+                    let flip_y = shape_kind.is_open() && ((dx >= 0.0) != (dy >= 0.0));
+                    let rect = if shift_held {
+                        if shape_kind == ShapeKind::Line {
+                            let angle = dy.atan2(dx);
+                            let snapped = (angle / (std::f32::consts::FRAC_PI_4)).round()
+                                * std::f32::consts::FRAC_PI_4;
+                            let len = (dx * dx + dy * dy).sqrt();
+                            let ex = start.x + snapped.cos() * len;
+                            let ey = start.y + snapped.sin() * len;
+                            let ndx = ex - start.x;
+                            let ndy = ey - start.y;
+                            let f = (ndx >= 0.0) != (ndy >= 0.0);
+                            return (
+                                [
+                                    start.x.min(ex),
+                                    start.y.min(ey),
+                                    ndx.abs().max(2.0),
+                                    ndy.abs().max(2.0),
+                                ],
+                                f,
+                            );
+                        }
+                        lock_draw_rect_aspect(start, end, 1.0)
+                    } else {
+                        [
+                            start.x.min(end.x),
+                            start.y.min(end.y),
+                            dx.abs().max(2.0),
+                            dy.abs().max(2.0),
+                        ]
+                    };
+                    (rect, flip_y)
+                };
+
+                if let (Some(start), Some(cur)) =
+                    (self.drag_start_pt, response.interact_pointer_pos())
+                {
+                    let cur_pt = to_page_pt_clamped(cur);
+                    let (rect_pt, flip_y) = build_drag_shape(start, cur_pt);
+                    let preview = ShapeAnnotation {
+                        id: 0,
+                        page_uid: 0,
+                        kind: shape_kind,
+                        rect: rect_pt,
+                        rotation_deg: 0.0,
+                        stroke_color: self.default_shape_stroke_color,
+                        stroke_width: self.default_shape_stroke_width,
+                        fill_color: if shape_kind.is_open() || !self.default_shape_fill_enabled {
+                            None
+                        } else {
+                            Some(self.default_shape_fill_color)
+                        },
+                        opacity: self.default_shape_opacity,
+                        flip_y,
+                    };
+                    paint_shape_on_canvas(painter, page_origin, self.zoom, &preview, 0.85);
+                }
+
+                if response.drag_stopped()
+                    && let Some(start) = self.drag_start_pt.take()
+                {
+                    let end = response
+                        .interact_pointer_pos()
+                        .map(to_page_pt_clamped)
+                        .unwrap_or(start);
+                    let (rect_pt, flip_y) = build_drag_shape(start, end);
+                    let min_span = if shape_kind.is_open() { 6.0 } else { 8.0 };
+                    if rect_pt[2].max(rect_pt[3]) >= min_span {
+                        self.place_new_shape(rect_pt, flip_y);
+                    }
+                } else if response.clicked()
+                    && let Some(pos) = response.interact_pointer_pos()
+                {
+                    self.drag_start_pt = None;
+                    let pt = to_page_pt_clamped(pos);
+                    let (dw, dh) = match shape_kind {
+                        ShapeKind::Line | ShapeKind::Curve => (120.0, 24.0),
+                        ShapeKind::RightArrow | ShapeKind::LeftArrow => (110.0, 56.0),
+                        ShapeKind::UpArrow | ShapeKind::DownArrow => (56.0, 110.0),
+                        ShapeKind::RoundedCallout
+                        | ShapeKind::OvalCallout
+                        | ShapeKind::CloudCallout => (110.0, 80.0),
+                        _ => (88.0, 88.0),
+                    };
+                    let x = (pt.x - dw * 0.5).clamp(0.0, (base_size.x - dw).max(0.0));
+                    let y = (pt.y - dh * 0.5).clamp(0.0, (base_size.y - dh).max(0.0));
+                    self.place_new_shape([x, y, dw, dh], false);
                 }
             }
             ToolMode::ColorBrush => {
@@ -6197,7 +6962,7 @@ impl LipiApp {
                         eraser.modified = true;
                     }
                 }
-                Annotation::Text(_) | Annotation::EditedText(_) => {}
+                Annotation::Text(_) | Annotation::EditedText(_) | Annotation::Shape(_) => {}
             }
         }
 
@@ -6248,9 +7013,11 @@ impl LipiApp {
         self.set_status("Erased overlay edits", false);
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn handle_select_and_image_transform(
         &mut self,
         ctx: &egui::Context,
+        painter: &egui::Painter,
         pointer_in_canvas: bool,
         page_origin: egui::Pos2,
         base_size: egui::Vec2,
@@ -6330,6 +7097,68 @@ impl LipiApp {
             return;
         }
 
+        if let Some(drag) = self.shape_drag {
+            if primary_down
+                && let Some(pos) = pointer_pos
+            {
+                let cur_pt = to_page_pt(pos);
+                let delta = cur_pt - drag.start_pointer_pt;
+                match drag.action {
+                    ImageDragAction::Move => {
+                        let [ox, oy, ow, oh] = drag.orig_rect;
+                        let nx = (ox + delta.x).clamp(-ow + 12.0, base_size.x - 12.0);
+                        let ny = (oy + delta.y).clamp(-oh + 12.0, base_size.y - 12.0);
+                        ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                        if let Some(doc) = self.doc.as_mut() {
+                            doc.set_shape_rect(drag.image_id, [nx, ny, ow, oh]);
+                        }
+                    }
+                    ImageDragAction::Resize(handle) => {
+                        ctx.set_cursor_icon(handle.cursor_rotated(drag.orig_rotation_deg));
+                        let new_rect = compute_rotated_resized_rect(
+                            drag.orig_rect,
+                            drag.orig_rotation_deg,
+                            delta,
+                            handle,
+                            shift_held,
+                            drag.aspect_ratio,
+                        );
+                        if let Some(doc) = self.doc.as_mut() {
+                            doc.set_shape_rect(drag.image_id, new_rect);
+                        }
+                    }
+                    ImageDragAction::Rotate {
+                        start_angle_rad,
+                        orig_rotation_deg,
+                        center_pt,
+                    } => {
+                        let cur_angle_rad = (cur_pt - center_pt).angle();
+                        let new_deg = compute_drag_rotation_deg(
+                            orig_rotation_deg,
+                            start_angle_rad,
+                            cur_angle_rad,
+                            shift_held,
+                        );
+                        if let Some(doc) = self.doc.as_mut() {
+                            doc.set_shape_rotation(drag.image_id, new_deg);
+                        }
+                        let screen_center = page_origin + center_pt.to_vec2() * self.zoom;
+                        let outward_angle = (pos - screen_center).angle();
+                        ctx.set_cursor_icon(egui::CursorIcon::None);
+                        let tooltip_painter = ctx.layer_painter(egui::LayerId::new(
+                            egui::Order::Tooltip,
+                            egui::Id::from(ctx.viewport_id()).with("lipi_rotate_cursor"),
+                        ));
+                        paint_rotate_cursor(&tooltip_painter, pos, outward_angle);
+                    }
+                }
+            }
+            if primary_released || !primary_down {
+                self.shape_drag = None;
+            }
+            return;
+        }
+
         if !pointer_in_canvas {
             return;
         }
@@ -6346,6 +7175,79 @@ impl LipiApp {
         // Keep the active image locked while a Photoshop-style adjustment dialog is open.
         if self.active_adjustment.is_some() {
             return;
+        }
+
+        if let Some(sel_id) = self.selected_shape_id
+            && let Some(Annotation::Shape(sel_shape)) = page_anns
+                .iter()
+                .find(|a| matches!(a, Annotation::Shape(s) if s.id == sel_id))
+        {
+            let sel_rect = self.image_screen_rect(page_origin, sel_shape.rect);
+            let sel_center = sel_rect.center();
+            let sel_size = sel_rect.size();
+            let sel_rot = sel_shape.rotation_deg;
+
+            let del_center = delete_button_center(sel_center, sel_size, sel_rot);
+            if del_center.distance(pos) <= DELETE_BTN_RADIUS_PX + 2.0 {
+                ctx.set_cursor_icon(egui::CursorIcon::PointingHand);
+                if primary_pressed {
+                    self.delete_selected_shape();
+                }
+                return;
+            }
+
+            for handle in ResizeHandle::ALL {
+                if rotated_handle_pos(sel_center, sel_size, sel_rot, handle).distance(pos)
+                    <= HANDLE_HIT_RADIUS_PX
+                {
+                    ctx.set_cursor_icon(handle.cursor_rotated(sel_rot));
+                    if primary_pressed {
+                        let aspect_ratio =
+                            sel_shape.rect[2].max(1.0) / sel_shape.rect[3].max(1.0);
+                        self.shape_drag = Some(ImageDragState {
+                            image_id: sel_shape.id,
+                            action: ImageDragAction::Resize(handle),
+                            start_pointer_pt: to_page_pt(pos),
+                            orig_rect: sel_shape.rect,
+                            orig_rotation_deg: sel_rot,
+                            aspect_ratio,
+                        });
+                    }
+                    return;
+                }
+            }
+
+            if let Some(outward_angle) =
+                hit_corner_rotate_zone(pos, sel_center, sel_size, sel_rot)
+            {
+                ctx.set_cursor_icon(egui::CursorIcon::None);
+                let tooltip_painter = ctx.layer_painter(egui::LayerId::new(
+                    egui::Order::Tooltip,
+                    egui::Id::from(ctx.viewport_id()).with("lipi_rotate_cursor"),
+                ));
+                paint_rotate_cursor(&tooltip_painter, pos, outward_angle);
+                if primary_pressed {
+                    let start_pt = to_page_pt(pos);
+                    let center_pt = egui::pos2(
+                        sel_shape.rect[0] + sel_shape.rect[2] * 0.5,
+                        sel_shape.rect[1] + sel_shape.rect[3] * 0.5,
+                    );
+                    let aspect_ratio = sel_shape.rect[2].max(1.0) / sel_shape.rect[3].max(1.0);
+                    self.shape_drag = Some(ImageDragState {
+                        image_id: sel_shape.id,
+                        action: ImageDragAction::Rotate {
+                            start_angle_rad: (start_pt - center_pt).angle(),
+                            orig_rotation_deg: sel_rot,
+                            center_pt,
+                        },
+                        start_pointer_pt: start_pt,
+                        orig_rect: sel_shape.rect,
+                        orig_rotation_deg: sel_rot,
+                        aspect_ratio,
+                    });
+                }
+                return;
+            }
         }
 
         if let Some(sel_id) = self.selected_image_id
@@ -6423,10 +7325,58 @@ impl LipiApp {
         }
 
         let pt = to_page_pt(pos);
-        let hit_image = page_anns.iter().rev().find_map(|ann| match ann {
+
+        // Hit-test images, added text, and edited text in reverse visual order so the topmost
+        // annotation wins. Clicking any Lipi-added or Lipi-edited text switches to Edit Text mode.
+        enum SelectTopHit {
+            Image(u64),
+            Shape(u64),
+            Text(LipiTextHit),
+        }
+        let mut note_count_total = 0usize;
+        for ann in page_anns {
+            if matches!(ann, Annotation::Text(_)) {
+                note_count_total += 1;
+            }
+        }
+        let mut remaining_notes = note_count_total;
+        let top_hit = page_anns.iter().rev().find_map(|ann| match ann {
             Annotation::Image(img) => {
                 if point_in_rotated_rect(pt, img.rect, img.rotation_deg) {
-                    Some(img)
+                    Some(SelectTopHit::Image(img.id))
+                } else {
+                    None
+                }
+            }
+            Annotation::Shape(s) => {
+                if s.hit_test(pt.x, pt.y, 6.0 / self.zoom.max(0.25)) {
+                    Some(SelectTopHit::Shape(s.id))
+                } else {
+                    None
+                }
+            }
+            Annotation::Text(t) => {
+                remaining_notes = remaining_notes.saturating_sub(1);
+                let note_idx = remaining_notes;
+                let rect = added_text_hit_rect(t);
+                if rect.contains(pt) {
+                    Some(SelectTopHit::Text(LipiTextHit::AddedNote {
+                        page_uid: t.page_uid,
+                        note_idx,
+                        note: t.clone(),
+                        rect,
+                    }))
+                } else {
+                    None
+                }
+            }
+            Annotation::EditedText(e) => {
+                let rect = edited_text_hit_rect(e);
+                if rect.contains(pt) {
+                    Some(SelectTopHit::Text(LipiTextHit::EditedRun {
+                        edited: e.clone(),
+                        rect,
+                    }))
                 } else {
                     None
                 }
@@ -6434,26 +7384,138 @@ impl LipiApp {
             _ => None,
         });
 
-        if let Some(img) = hit_image {
-            ctx.set_cursor_icon(egui::CursorIcon::Grab);
-            if primary_pressed {
-                self.selected_image_id = Some(img.id);
-                let aspect_ratio = img.pixel_width.max(1) as f32 / img.pixel_height.max(1) as f32;
-                self.image_drag = Some(ImageDragState {
-                    image_id: img.id,
-                    action: ImageDragAction::Move,
-                    start_pointer_pt: pt,
-                    orig_rect: img.rect,
-                    orig_rotation_deg: img.rotation_deg,
-                    aspect_ratio,
-                });
+        match top_hit {
+            Some(SelectTopHit::Image(img_id)) => {
+                if let Some(Annotation::Image(img)) = page_anns
+                    .iter()
+                    .find(|a| matches!(a, Annotation::Image(i) if i.id == img_id))
+                {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                    if primary_pressed {
+                        self.selected_shape_id = None;
+                        self.shape_drag = None;
+                        self.selected_image_id = Some(img.id);
+                        let aspect_ratio =
+                            img.pixel_width.max(1) as f32 / img.pixel_height.max(1) as f32;
+                        self.image_drag = Some(ImageDragState {
+                            image_id: img.id,
+                            action: ImageDragAction::Move,
+                            start_pointer_pt: pt,
+                            orig_rect: img.rect,
+                            orig_rotation_deg: img.rotation_deg,
+                            aspect_ratio,
+                        });
+                    }
+                }
             }
-        } else if primary_pressed {
-            let page_rect = egui::Rect::from_min_size(page_origin, base_size * self.zoom);
-            if page_rect.contains(pos) {
-                self.selected_image_id = None;
+            Some(SelectTopHit::Shape(shape_id)) => {
+                if let Some(Annotation::Shape(s)) = page_anns
+                    .iter()
+                    .find(|a| matches!(a, Annotation::Shape(sh) if sh.id == shape_id))
+                {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                    if primary_pressed {
+                        self.selected_image_id = None;
+                        self.image_drag = None;
+                        self.selected_shape_id = Some(s.id);
+                        let aspect_ratio = s.rect[2].max(1.0) / s.rect[3].max(1.0);
+                        self.shape_drag = Some(ImageDragState {
+                            image_id: s.id,
+                            action: ImageDragAction::Move,
+                            start_pointer_pt: pt,
+                            orig_rect: s.rect,
+                            orig_rotation_deg: s.rotation_deg,
+                            aspect_ratio,
+                        });
+                    }
+                }
+            }
+            Some(SelectTopHit::Text(hit)) => {
+                ctx.set_cursor_icon(egui::CursorIcon::Text);
+                let screen_rect = self.image_screen_rect(page_origin, rect_to_array(hit.rect()));
+                let color = match &hit {
+                    LipiTextHit::AddedNote { .. } => egui::Color32::from_rgb(230, 145, 35),
+                    LipiTextHit::EditedRun { .. } => egui::Color32::from_rgb(40, 165, 85),
+                };
+                painter.rect_stroke(
+                    screen_rect.expand(1.5),
+                    egui::CornerRadius::same(2),
+                    egui::Stroke::new(1.2, color),
+                    egui::StrokeKind::Outside,
+                );
+                if primary_pressed {
+                    self.open_lipi_text_hit(ctx, hit);
+                }
+            }
+            None => {
+                if let Some(run) = self.saved_lipi_run_hit_at(pt) {
+                    ctx.set_cursor_icon(egui::CursorIcon::Text);
+                    let screen_rect = self.image_screen_rect(page_origin, run.display_bbox);
+                    let color = if run.font_res_name.starts_with(b"LipiEditF_") {
+                        egui::Color32::from_rgb(40, 165, 85)
+                    } else {
+                        egui::Color32::from_rgb(230, 145, 35)
+                    };
+                    painter.rect_stroke(
+                        screen_rect.expand(1.5),
+                        egui::CornerRadius::same(2),
+                        egui::Stroke::new(1.2, color),
+                        egui::StrokeKind::Outside,
+                    );
+                    if primary_pressed {
+                        self.activate_edit_text_mode();
+                        self.open_editor_for_run(ctx, run, None);
+                    }
+                } else if primary_pressed {
+                    let page_rect = egui::Rect::from_min_size(page_origin, base_size * self.zoom);
+                    if page_rect.contains(pos) {
+                        self.selected_image_id = None;
+                        self.selected_shape_id = None;
+                    }
+                }
             }
         }
+    }
+
+    fn place_new_shape(&mut self, rect: [f32; 4], flip_y: bool) {
+        let Some(doc) = self.doc.as_mut() else {
+            return;
+        };
+        let Some(page_uid) = doc.page_uid_at(self.current_page) else {
+            return;
+        };
+        let id = self.next_overlay_id;
+        self.next_overlay_id = self.next_overlay_id.saturating_add(1);
+        let kind = self.active_shape_kind;
+        doc.add_annotation(Annotation::Shape(ShapeAnnotation {
+            id,
+            page_uid,
+            kind,
+            rect,
+            rotation_deg: 0.0,
+            stroke_color: self.default_shape_stroke_color,
+            stroke_width: self.default_shape_stroke_width,
+            fill_color: if kind.is_open() || !self.default_shape_fill_enabled {
+                None
+            } else {
+                Some(self.default_shape_fill_color)
+            },
+            opacity: self.default_shape_opacity,
+            flip_y,
+        }));
+        self.push_undo(page_uid, UndoEntry::LastAdded);
+        self.selected_image_id = None;
+        self.image_drag = None;
+        self.selected_shape_id = Some(id);
+        self.shape_drag = None;
+        self.tool = ToolMode::Select;
+        self.set_status(
+            format!(
+                "Added {} — drag to move, resize handles, or rotate outside corners",
+                kind.label()
+            ),
+            false,
+        );
     }
 
     fn place_pending_image(&mut self, rect: [f32; 4]) {
@@ -6543,6 +7605,109 @@ impl eframe::App for LipiApp {
 }
 
 impl LipiApp {
+    fn activate_edit_text_mode(&mut self) {
+        if self.active_adjustment.is_some() {
+            self.cancel_active_adjustment();
+        }
+        self.selected_image_id = None;
+        self.image_drag = None;
+        self.drag_start_pt = None;
+        self.brush_picking_color = false;
+        self.clone_picking_source = false;
+        self.tool = ToolMode::EditText;
+        self.ensure_font_index();
+        self.refresh_page_text_cache(false);
+    }
+
+    fn saved_lipi_run_hit_at(&mut self, pt: egui::Pos2) -> Option<PdfTextRun> {
+        let has_lipi_fonts = self
+            .doc
+            .as_ref()
+            .is_some_and(|d| d.page_has_lipi_text_resources(self.current_page));
+        if !has_lipi_fonts {
+            return None;
+        }
+        self.refresh_page_text_cache(false);
+        let Some((_, _, PageTextKind::EditableText(runs))) = self.page_text_cache.as_ref() else {
+            return None;
+        };
+        runs.iter().rev().find_map(|run| {
+            if !is_lipi_text_font_name(&run.font_res_name) {
+                return None;
+            }
+            let [x, y, w, h] = run.display_bbox;
+            let rect = egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h));
+            if rect.contains(pt) {
+                Some(run.clone())
+            } else {
+                None
+            }
+        })
+    }
+
+    fn open_editor_for_added_note(
+        &mut self,
+        ctx: &egui::Context,
+        uid: u64,
+        idx: usize,
+        note: TextAnnotation,
+    ) {
+        let mut st = note.style.clone();
+        st.font_size = note.font_size;
+        st.color_rgb = note.color;
+        let (font_path, font_face_index, egui_family) = if let Some(fp) = &note.font_path {
+            let eg = self
+                .ensure_egui_font_loaded(ctx, fp, note.font_face_index)
+                .ok();
+            (Some(fp.clone()), note.font_face_index, eg)
+        } else {
+            match self.resolve_style_font(ctx, &st.font_family, st.bold, st.italic) {
+                Some((p, fi, _, _, eg)) => (Some(p), fi, Some(eg)),
+                None => (None, 0, None),
+            }
+        };
+        self.text_picking_color = None;
+        self.active_text_edit = Some(ActiveTextEdit {
+            target: TextEditTarget::AddedTextNote {
+                page_uid: uid,
+                text_index_on_page: idx,
+                x: note.x,
+                y: note.y,
+                font_path,
+                font_face_index,
+                egui_family,
+                box_width: note.box_width,
+            },
+            draft_text: note.text,
+            style: st,
+            box_width_pt: note.box_width,
+            box_height_pt: None,
+            offset_pt: [0.0, 0.0],
+            move_drag: None,
+            resize_drag: None,
+            focus_requested: true,
+            just_opened: true,
+        });
+        self.refresh_current_page_text_preview();
+    }
+
+    fn open_lipi_text_hit(&mut self, ctx: &egui::Context, hit: LipiTextHit) {
+        self.activate_edit_text_mode();
+        match hit {
+            LipiTextHit::AddedNote {
+                page_uid,
+                note_idx,
+                note,
+                ..
+            } => {
+                self.open_editor_for_added_note(ctx, page_uid, note_idx, note);
+            }
+            LipiTextHit::EditedRun { edited, .. } => {
+                self.open_editor_for_run(ctx, edited.original.clone(), Some(edited));
+            }
+        }
+    }
+
     fn handle_edit_text_interaction(
         &mut self,
         ctx: &egui::Context,
@@ -6562,16 +7727,12 @@ impl LipiApp {
         };
 
         let modal_open = self.missing_font_modal.is_some() || self.image_based_notice;
-        let runs: Vec<PdfTextRun> = match self.page_text_cache.as_ref().map(|(_, _, k)| k) {
-            Some(PageTextKind::EditableText(r)) => r.clone(),
-            Some(PageTextKind::ImageBased) => {
-                if clicked_pt.is_some() && !modal_open {
-                    self.image_based_notice = true;
-                }
-                return;
-            }
-            _ => Vec::new(),
-        };
+        let (runs, is_image_based): (Vec<PdfTextRun>, bool) =
+            match self.page_text_cache.as_ref().map(|(_, _, k)| k) {
+                Some(PageTextKind::EditableText(r)) => (r.clone(), false),
+                Some(PageTextKind::ImageBased) => (Vec::new(), true),
+                _ => (Vec::new(), false),
+            };
 
         let edited_map: HashMap<u64, EditedTextRun> = page_anns
             .iter()
@@ -6586,25 +7747,20 @@ impl LipiApp {
 
         for run in &runs {
             let existing = edited_map.get(&run.id);
-            let off = existing.map_or([0.0, 0.0], |e| e.offset_pt);
-            let [bx, by, bw, bh] = run.display_bbox;
-            let x = bx + off[0];
-            let y = by + off[1];
-            let w = existing.and_then(|e| e.box_width).unwrap_or(bw);
-            let h = if let Some(ed) = existing {
-                let lc = ed.new_text.split('\n').count().max(1) as f32;
-                bh.max(lc * ed.style.line_height_pt())
+            let hit_rect_pt = if let Some(ed) = existing {
+                edited_text_hit_rect(ed)
             } else {
-                bh
+                let [bx, by, bw, bh] = run.display_bbox;
+                egui::Rect::from_min_size(egui::pos2(bx, by), egui::vec2(bw, bh))
             };
-            let rect = egui::Rect::from_min_size(
-                page_origin + egui::vec2(x * zoom, y * zoom),
-                egui::vec2(w * zoom, h * zoom),
-            );
-            let hit = hover_pt.is_some_and(|p| p.x >= x && p.x <= x + w && p.y >= y && p.y <= y + h);
+            let rect = self.image_screen_rect(page_origin, rect_to_array(hit_rect_pt));
+            let hit = hover_pt.is_some_and(|p| hit_rect_pt.contains(p));
             let is_edited = existing.is_some();
 
             if is_edited {
+                if hit && !modal_open {
+                    hovered_any = true;
+                }
                 painter.rect_stroke(
                     rect.expand(1.5),
                     egui::CornerRadius::same(2),
@@ -6626,14 +7782,28 @@ impl LipiApp {
                 );
             }
 
-            if !modal_open
-                && let Some(cp) = clicked_pt
-                && cp.x >= x
-                && cp.x <= x + w
-                && cp.y >= y
-                && cp.y <= y + h
-            {
+            if !modal_open && clicked_pt.is_some_and(|cp| hit_rect_pt.contains(cp)) {
                 click_run = Some((run.clone(), existing.cloned()));
+            }
+        }
+
+        // Also draw/hit-test edited runs even when `runs` is empty (e.g. cached fallback).
+        if runs.is_empty() {
+            for ed in edited_map.values() {
+                let hit_rect_pt = edited_text_hit_rect(ed);
+                let rect = self.image_screen_rect(page_origin, rect_to_array(hit_rect_pt));
+                if hover_pt.is_some_and(|p| hit_rect_pt.contains(p)) && !modal_open {
+                    hovered_any = true;
+                }
+                painter.rect_stroke(
+                    rect.expand(1.5),
+                    egui::CornerRadius::same(2),
+                    egui::Stroke::new(1.2, egui::Color32::from_rgb(40, 165, 85)),
+                    egui::StrokeKind::Outside,
+                );
+                if !modal_open && clicked_pt.is_some_and(|cp| hit_rect_pt.contains(cp)) {
+                    click_run = Some((ed.original.clone(), Some(ed.clone())));
+                }
             }
         }
 
@@ -6641,25 +7811,12 @@ impl LipiApp {
         let mut note_idx = 0usize;
         for ann in page_anns {
             if let Annotation::Text(t) = ann {
-                let line_count = t.text.split('\n').count().max(1) as f32;
-                let longest = t
-                    .text
-                    .split('\n')
-                    .map(|l| l.chars().count())
-                    .max()
-                    .unwrap_or(1)
-                    .max(1) as f32;
-                let est_w = (longest * t.font_size * 0.58 + t.style.indent_pt())
-                    .max(t.box_width.unwrap_or(0.0))
-                    .max(24.0);
-                let est_h = (line_count * t.style.line_height_pt()).max(t.font_size * 1.25).max(12.0);
+                let hit_rect_pt = added_text_hit_rect(t);
                 let rect = egui::Rect::from_min_size(
-                    page_origin + egui::vec2(t.x * zoom, t.y * zoom),
-                    egui::vec2(est_w * zoom, est_h * zoom),
+                    page_origin + hit_rect_pt.min.to_vec2() * zoom,
+                    hit_rect_pt.size() * zoom,
                 );
-                let hit = hover_pt.is_some_and(|p| {
-                    p.x >= t.x && p.x <= t.x + est_w && p.y >= t.y && p.y <= t.y + est_h
-                });
+                let hit = hover_pt.is_some_and(|p| hit_rect_pt.contains(p));
                 if hit && !modal_open {
                     hovered_any = true;
                     painter.rect_stroke(
@@ -6669,13 +7826,7 @@ impl LipiApp {
                         egui::StrokeKind::Outside,
                     );
                 }
-                if !modal_open
-                    && let Some(cp) = clicked_pt
-                    && cp.x >= t.x
-                    && cp.x <= t.x + est_w
-                    && cp.y >= t.y
-                    && cp.y <= t.y + est_h
-                {
+                if !modal_open && clicked_pt.is_some_and(|cp| hit_rect_pt.contains(cp)) {
                     click_note = Some((t.page_uid, note_idx, t.clone()));
                 }
                 note_idx += 1;
@@ -6688,44 +7839,11 @@ impl LipiApp {
 
         if !modal_open && clicked_pt.is_some() {
             if let Some((uid, idx, note)) = click_note {
-                let mut st = note.style.clone();
-                st.font_size = note.font_size;
-                st.color_rgb = note.color;
-                let (font_path, font_face_index, egui_family) = if let Some(fp) = &note.font_path {
-                    let eg = self
-                        .ensure_egui_font_loaded(ctx, fp, note.font_face_index)
-                        .ok();
-                    (Some(fp.clone()), note.font_face_index, eg)
-                } else {
-                    match self.resolve_style_font(ctx, &st.font_family, st.bold, st.italic) {
-                        Some((p, fi, _, _, eg)) => (Some(p), fi, Some(eg)),
-                        None => (None, 0, None),
-                    }
-                };
-                self.active_text_edit = Some(ActiveTextEdit {
-                    target: TextEditTarget::AddedTextNote {
-                        page_uid: uid,
-                        text_index_on_page: idx,
-                        x: note.x,
-                        y: note.y,
-                        font_path,
-                        font_face_index,
-                        egui_family,
-                        box_width: note.box_width,
-                    },
-                    draft_text: note.text,
-                    style: st,
-                    box_width_pt: note.box_width,
-                    box_height_pt: None,
-                    offset_pt: [0.0, 0.0],
-                    move_drag: None,
-                    resize_drag: None,
-                    focus_requested: true,
-                    just_opened: true,
-                });
-                self.refresh_current_page_text_preview();
+                self.open_editor_for_added_note(ctx, uid, idx, note);
             } else if let Some((run, existing)) = click_run {
                 self.open_editor_for_run(ctx, run, existing);
+            } else if is_image_based {
+                self.image_based_notice = true;
             }
         }
     }
@@ -9525,6 +10643,17 @@ fn build_page_composite(
                 let bb = rotated_rect_aabb(c, egui::vec2(i.rect[2], i.rect[3]), i.rotation_deg);
                 Some([bb.min.x, bb.min.y, bb.width(), bb.height()])
             }
+            Annotation::Shape(s) => {
+                let c = egui::pos2(s.rect[0] + s.rect[2] * 0.5, s.rect[1] + s.rect[3] * 0.5);
+                let bb = rotated_rect_aabb(c, egui::vec2(s.rect[2], s.rect[3]), s.rotation_deg);
+                let pad = s.stroke_width * 0.5 + 1.0;
+                Some([
+                    bb.min.x - pad,
+                    bb.min.y - pad,
+                    bb.width() + pad * 2.0,
+                    bb.height() + pad * 2.0,
+                ])
+            }
             Annotation::Paint(p) => Some(p.rect),
             Annotation::Text(_) | Annotation::EditedText(_) => None,
         }) else {
@@ -9622,6 +10751,14 @@ fn blend_annotation_at_point(cur: &mut [f32; 3], ann: &Annotation, pt_x: f32, pt
                     ImageBlendMode::Normal => cur[c] * (1.0 - eff_a) + src * eff_a,
                     ImageBlendMode::Multiply => composite_multiply_channel(cur[c], src, eff_a),
                 };
+            }
+        }
+        Annotation::Shape(s) => {
+            if let Some((rgb, eff_a)) = s.sample_at(pt_x, pt_y) {
+                for c in 0..3 {
+                    let src = rgb[c] as f32 / 255.0;
+                    cur[c] = cur[c] * (1.0 - eff_a) + src * eff_a;
+                }
             }
         }
         Annotation::Paint(p) => {
@@ -11076,6 +12213,232 @@ fn sample_paper_bg_rgb(
     Some([c[0], c[1], c[2]])
 }
 
+enum LipiTextHit {
+    AddedNote {
+        page_uid: u64,
+        note_idx: usize,
+        note: TextAnnotation,
+        rect: egui::Rect,
+    },
+    EditedRun {
+        edited: EditedTextRun,
+        rect: egui::Rect,
+    },
+}
+
+impl LipiTextHit {
+    fn rect(&self) -> egui::Rect {
+        match self {
+            Self::AddedNote { rect, .. } | Self::EditedRun { rect, .. } => *rect,
+        }
+    }
+}
+
+/// Render a compact `Shapes ▾` button that opens the 7-column visual shape gallery popup
+/// matching the classic MS Paint Shapes picker. Returns `Some(kind)` when a user picks a shape.
+fn render_shape_gallery_button(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    current: ShapeKind,
+    is_dark: bool,
+) -> Option<ShapeKind> {
+    let icon_color = if is_dark {
+        egui::Color32::from_rgb(232, 236, 242)
+    } else {
+        egui::Color32::from_rgb(30, 34, 42)
+    };
+    let label = format!("{} ▾", current.label());
+    let (btn_rect, btn_resp) = ui.allocate_exact_size(
+        egui::vec2(126.0, 24.0),
+        egui::Sense::click(),
+    );
+    let visuals = ui.style().interact(&btn_resp);
+    ui.painter().rect_filled(
+        btn_rect,
+        egui::CornerRadius::same(4),
+        visuals.bg_fill,
+    );
+    ui.painter().rect_stroke(
+        btn_rect,
+        egui::CornerRadius::same(4),
+        visuals.bg_stroke,
+        egui::StrokeKind::Inside,
+    );
+    let preview_rect = egui::Rect::from_min_size(
+        btn_rect.min + egui::vec2(4.0, 2.0),
+        egui::vec2(20.0, 20.0),
+    );
+    paint_shape_icon(ui.painter(), preview_rect, current, icon_color);
+    ui.painter().text(
+        egui::pos2(preview_rect.right() + 6.0, btn_rect.center().y),
+        egui::Align2::LEFT_CENTER,
+        label,
+        egui::FontId::proportional(12.0),
+        icon_color,
+    );
+    let btn_resp = btn_resp.on_hover_text("Choose a shape to draw");
+
+    let popup_id = ui.make_persistent_id((id_salt, "shape_gallery_popup"));
+    let mut picked: Option<ShapeKind> = None;
+
+    egui::Popup::menu(&btn_resp)
+        .id(popup_id)
+        .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+        .show(|ui| {
+            ui.set_min_width(256.0);
+            egui::ScrollArea::vertical()
+                .max_height(156.0)
+                .show(ui, |ui| {
+                    egui::Grid::new((id_salt, "shape_grid"))
+                        .spacing([3.0, 3.0])
+                        .show(ui, |ui| {
+                            for (idx, kind) in ShapeKind::ALL.iter().copied().enumerate() {
+                                let is_sel = kind == current;
+                                let (cell_rect, cell_resp) = ui.allocate_exact_size(
+                                    egui::vec2(32.0, 32.0),
+                                    egui::Sense::click(),
+                                );
+                                let bg = if is_sel {
+                                    egui::Color32::from_rgba_unmultiplied(44, 130, 230, 55)
+                                } else if cell_resp.hovered() {
+                                    if is_dark {
+                                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                                    } else {
+                                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 18)
+                                    }
+                                } else {
+                                    egui::Color32::TRANSPARENT
+                                };
+                                let border = if is_sel {
+                                    egui::Stroke::new(1.5, egui::Color32::from_rgb(44, 130, 230))
+                                } else if cell_resp.hovered() {
+                                    egui::Stroke::new(
+                                        1.0,
+                                        if is_dark {
+                                            egui::Color32::from_gray(110)
+                                        } else {
+                                            egui::Color32::from_gray(170)
+                                        },
+                                    )
+                                } else {
+                                    egui::Stroke::NONE
+                                };
+                                ui.painter().rect_filled(cell_rect, egui::CornerRadius::same(4), bg);
+                                if border != egui::Stroke::NONE {
+                                    ui.painter().rect_stroke(
+                                        cell_rect,
+                                        egui::CornerRadius::same(4),
+                                        border,
+                                        egui::StrokeKind::Inside,
+                                    );
+                                }
+                                paint_shape_icon(ui.painter(), cell_rect, kind, icon_color);
+                                if cell_resp.on_hover_text(kind.label()).clicked() {
+                                    picked = Some(kind);
+                                }
+                                if (idx + 1) % 7 == 0 {
+                                    ui.end_row();
+                                }
+                            }
+                        });
+                });
+            ui.separator();
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.weak("Shapes");
+            });
+        });
+
+    if picked.is_some() {
+        egui::Popup::close_id(ui.ctx(), popup_id);
+    }
+    picked
+}
+
+fn should_suppress_click_after_commit(tool_is_add_text: bool, draft_text: &str) -> bool {
+    tool_is_add_text && !draft_text.trim().is_empty()
+}
+
+fn rect_to_array(r: egui::Rect) -> [f32; 4] {
+    [r.min.x, r.min.y, r.width(), r.height()]
+}
+
+fn added_text_hit_rect(t: &TextAnnotation) -> egui::Rect {
+    let line_count = t.text.split('\n').count().max(1) as f32;
+    let longest = t
+        .text
+        .split('\n')
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(1)
+        .max(1) as f32;
+    let est_w = (longest * t.font_size * 0.58 + t.style.indent_pt())
+        .max(t.box_width.unwrap_or(0.0))
+        .max(24.0);
+    let est_h = (line_count * t.style.line_height_pt())
+        .max(t.font_size * 1.25)
+        .max(12.0);
+    egui::Rect::from_min_size(egui::pos2(t.x, t.y), egui::vec2(est_w, est_h))
+}
+
+fn edited_text_hit_rect(e: &EditedTextRun) -> egui::Rect {
+    let [bx, by, bw, bh] = e.original.display_bbox;
+    let x = bx + e.offset_pt[0];
+    let y = by + e.offset_pt[1];
+    let line_count = e.new_text.split('\n').count().max(1) as f32;
+    let longest = e
+        .new_text
+        .split('\n')
+        .map(|l| l.chars().count())
+        .max()
+        .unwrap_or(1)
+        .max(1) as f32;
+    let est_text_w = longest * e.font_size * 0.58 + e.style.indent_pt();
+    let w = if let Some(custom_w) = e.box_width {
+        custom_w.max(24.0)
+    } else {
+        bw.max(est_text_w).max(24.0)
+    };
+    let h = bh
+        .max(line_count * e.style.line_height_pt())
+        .max(e.font_size * 1.25)
+        .max(12.0);
+    egui::Rect::from_min_size(egui::pos2(x, y), egui::vec2(w, h))
+}
+
+/// Find the topmost Lipi-added (`Annotation::Text`) or Lipi-edited (`Annotation::EditedText`)
+/// text annotation at page-point coordinate `pt`, preserving exact `text_index_on_page`.
+fn find_lipi_text_hit(page_anns: &[Annotation], pt: egui::Pos2) -> Option<LipiTextHit> {
+    let mut best: Option<LipiTextHit> = None;
+    let mut note_idx = 0usize;
+    for ann in page_anns {
+        match ann {
+            Annotation::Text(t) => {
+                let rect = added_text_hit_rect(t);
+                if rect.contains(pt) {
+                    best = Some(LipiTextHit::AddedNote {
+                        page_uid: t.page_uid,
+                        note_idx,
+                        note: t.clone(),
+                        rect,
+                    });
+                }
+                note_idx += 1;
+            }
+            Annotation::EditedText(e) => {
+                let rect = edited_text_hit_rect(e);
+                if rect.contains(pt) {
+                    best = Some(LipiTextHit::EditedRun {
+                        edited: e.clone(),
+                        rect,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+    best
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -11444,5 +12807,96 @@ mod tests {
         push_recent_file(&mut list, PathBuf::from(r"C:\Docs\D.pdf"), 3);
         assert_eq!(list.len(), 3);
         assert_eq!(list[0], PathBuf::from(r"C:\Docs\D.pdf"));
+    }
+
+    #[test]
+    fn find_lipi_text_hit_returns_topmost_added_or_edited_text() {
+        let note0 = Annotation::Text(TextAnnotation {
+            page_uid: 1,
+            x: 50.0,
+            y: 50.0,
+            text: "First note".to_string(),
+            font_size: 14.0,
+            color: [0, 0, 0],
+            style: TextFormatStyle::default(),
+            font_path: None,
+            font_face_index: 0,
+            box_width: None,
+        });
+        let note1 = Annotation::Text(TextAnnotation {
+            page_uid: 1,
+            x: 60.0,
+            y: 52.0,
+            text: "Second note".to_string(),
+            font_size: 14.0,
+            color: [0, 0, 0],
+            style: TextFormatStyle::default(),
+            font_path: None,
+            font_face_index: 0,
+            box_width: None,
+        });
+        let anns = vec![note0, note1];
+
+        // Clicking overlap hits the topmost note with accurate note_idx = 1.
+        match find_lipi_text_hit(&anns, egui::pos2(70.0, 56.0)) {
+            Some(LipiTextHit::AddedNote { note_idx, note, .. }) => {
+                assert_eq!(note_idx, 1);
+                assert_eq!(note.text, "Second note");
+            }
+            _ => panic!("expected AddedNote hit for overlapping region"),
+        }
+
+        // Clicking left edge of note0 hits note_idx = 0.
+        match find_lipi_text_hit(&anns, egui::pos2(54.0, 56.0)) {
+            Some(LipiTextHit::AddedNote { note_idx, note, .. }) => {
+                assert_eq!(note_idx, 0);
+                assert_eq!(note.text, "First note");
+            }
+            _ => panic!("expected AddedNote hit for note0"),
+        }
+
+        // EditedText respects offset_pt and expanded replacement text width.
+        let edited = EditedTextRun {
+            id: 7,
+            page_uid: 1,
+            original: PdfTextRun {
+                id: 3,
+                page_uid: 1,
+                ops: Vec::new(),
+                font_res_name: b"F1".to_vec(),
+                raw_base_font: "Helvetica".to_string(),
+                requested_font: crate::font_manager::RequestedFont::from_pdf_name("Helvetica"),
+                text: "Hi".to_string(),
+                display_bbox: [100.0, 200.0, 16.0, 14.0],
+                eff_matrix: [12.0, 0.0, 0.0, 12.0, 100.0, 600.0],
+                font_size: 12.0,
+                color_rgb: [0, 0, 0],
+                render_mode: 0,
+            },
+            new_text: "Much longer edited replacement text".to_string(),
+            font_path: PathBuf::from("dummy.ttf"),
+            font_face_index: 0,
+            font_display_name: "Dummy".to_string(),
+            font_size: 12.0,
+            color_rgb: [0, 0, 0],
+            style: TextFormatStyle::from_basic("Dummy".to_string(), 12.0, [0, 0, 0], false, false),
+            box_width: None,
+            offset_pt: [20.0, 10.0],
+        };
+        let anns2 = vec![Annotation::EditedText(edited)];
+        assert!(find_lipi_text_hit(&anns2, egui::pos2(105.0, 205.0)).is_none());
+        match find_lipi_text_hit(&anns2, egui::pos2(250.0, 216.0)) {
+            Some(LipiTextHit::EditedRun { edited, .. }) => assert_eq!(edited.id, 7),
+            _ => panic!("expected EditedRun hit on expanded moved text"),
+        }
+    }
+
+    #[test]
+    fn add_text_outside_click_suppresses_new_box_only_when_non_empty() {
+        assert!(should_suppress_click_after_commit(true, "dwdwd"));
+        assert!(should_suppress_click_after_commit(true, "  hello  "));
+        assert!(!should_suppress_click_after_commit(true, ""));
+        assert!(!should_suppress_click_after_commit(true, "   \n  "));
+        assert!(!should_suppress_click_after_commit(false, "dwdwd"));
     }
 }

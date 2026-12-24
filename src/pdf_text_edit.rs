@@ -840,8 +840,12 @@ pub fn bake_edited_text_on_page(
     strip_text_run_ops(doc, page_id, &to_strip)?;
 
     // 2. Collect all characters used per (font_path, face_index) so /W and /ToUnicode cover them.
+    //    Skip empty replacement runs (deleted PDF text) so we don't embed an unused font.
     let mut chars_by_font: HashMap<(PathBuf, u32), BTreeSet<char>> = HashMap::new();
     for e in edits {
+        if e.new_text.is_empty() {
+            continue;
+        }
         let entry = chars_by_font
             .entry((e.font_path.clone(), e.font_face_index))
             .or_default();

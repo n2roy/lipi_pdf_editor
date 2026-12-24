@@ -35,7 +35,7 @@ try {
         if ($LASTEXITCODE -ne 0) {
             throw "ISCC failed with exit code $LASTEXITCODE"
         }
-        Copy-Item -Force (Join-Path $TmpOut "LipiPDFEditor-Setup-1.0.3.exe") (Join-Path $PSScriptRoot "LipiPDFEditor-Setup-1.0.3.exe")
+        Copy-Item -Force (Join-Path $TmpOut "LipiPDFEditor-Setup-1.0.4.exe") (Join-Path $PSScriptRoot "LipiPDFEditor-Setup-1.0.4.exe")
     } elseif ($MakeNsis) {
         Write-Host "Packaging Windows installer with NSIS..." -ForegroundColor Cyan
         & $MakeNsis (Join-Path $PSScriptRoot "lipi_pdf_editor.nsi")
@@ -46,7 +46,7 @@ try {
         throw "Neither Inno Setup 6 (ISCC.exe) nor NSIS (makensis.exe) was found."
     }
 
-    $OutExe = Join-Path $PSScriptRoot "LipiPDFEditor-Setup-1.0.3.exe"
+    $OutExe = Join-Path $PSScriptRoot "LipiPDFEditor-Setup-1.0.4.exe"
     $SizeMB = [math]::Round((Get-Item $OutExe).Length / 1MB, 2)
     Write-Host "Built installer: $OutExe ($SizeMB MB)" -ForegroundColor Green
 } finally {

@@ -5,11 +5,11 @@
 <h1 align="center">Lipi PDF Editor</h1>
 
 <p align="center">
-  A fast, native Windows PDF viewer &amp; editor built in Rust — featuring direct PDF text editing with Google Docs / Word-style formatting, Photoshop-style non-destructive image adjustments, multi-tab editing, brush/clone/eraser tools, printing, and page management.
+  A fast, native Windows PDF viewer &amp; editor built in Rust — featuring direct PDF text editing with Google Docs / Word-style formatting, 23 vector shapes, Photoshop-style non-destructive image adjustments, multi-tab editing, brush/clone/eraser tools, printing, and page management.
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.0.3-blue" alt="Version 1.0.3" />
+  <img src="https://img.shields.io/badge/version-1.0.4-blue" alt="Version 1.0.4" />
   <img src="https://img.shields.io/badge/built%20with-Rust%202024-orange" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/platform-Windows-0078D6" alt="Windows" />
 </p>
@@ -17,8 +17,8 @@
 ---
 
 <p align="center">
-  <a href="https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.3.exe">
-    <img src="https://img.shields.io/badge/Download%20Latest-v1.0.3%20(.exe)-2276D2?style=for-the-badge&logo=windows&logoColor=white" alt="Download Lipi PDF Editor v1.0.3" />
+  <a href="https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.4.exe">
+    <img src="https://img.shields.io/badge/Download%20Latest-v1.0.4%20(.exe)-2276D2?style=for-the-badge&logo=windows&logoColor=white" alt="Download Lipi PDF Editor v1.0.4" />
   </a>
 </p>
 
@@ -26,7 +26,8 @@
 
 | Version | Installer | Size | Notes |
 | :--- | :--- | :--- | :--- |
-| **v1.0.3 (Latest)** | [LipiPDFEditor-Setup-1.0.3.exe](https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.3.exe) | 7.96 MB | Redesigned Dark/Light **Unsaved changes** dialog (`Don't Save` / `Cancel` / `Save` pill buttons, close `×`, `Esc` support) |
+| **v1.0.4 (Latest)** | [LipiPDFEditor-Setup-1.0.4.exe](https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.4.exe) | 6.20 MB | Added **Add Shape** gallery (23 vector shapes with resize, rotate, fill/stroke/opacity &amp; vector PDF export), click any Lipi-added/edited text (live or saved) to enter **Edit Text** mode, fixed **Add Text** outside-click for non-empty boxes, and added red **Delete** button for selected text boxes |
+| **v1.0.3** | [LipiPDFEditor-Setup-1.0.3.exe](https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.3.exe) | 7.96 MB | Redesigned Dark/Light **Unsaved changes** dialog (`Don't Save` / `Cancel` / `Save` pill buttons, close `×`, `Esc` support) |
 | **v1.0.2** | [LipiPDFEditor-Setup-1.0.2.exe](https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.2.exe) | 7.96 MB | Direct PDF text editing, Word/Docs formatting bar, drag-resize/move text boxes, RGB & PDF eyedropper, Print, Open Recent, Create New PDF, page drag-reorder & multi-select rotate, Help & GitHub update checker |
 | **v1.0.1** | [LipiPDFEditor-Setup-1.0.1.exe](https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.1.exe) | 7.77 MB | Previous release — new app icon, Windows installer & PDF associations |
 
@@ -47,7 +48,9 @@ Browse all installers: [github.com/n2roy/lipi_pdf_editor/tree/master/installer](
 ### Text Editing & Word / Docs-Style Formatting
 - **Edit Existing PDF Text (`Edit Text`)** — click any editable text run on the page to edit it directly in place while keeping the rest of the page intact. Image-based and invisible-OCR-only pages are detected and reported clearly.
 - **Smart Font Detection & Installer** — checks Windows System Fonts, per-user Windows Fonts, and Lipi's local font cache (`%APPDATA%\lipi_pdf_editor\fonts`). If a font is missing, Lipi offers to search and download it (Google Fonts) or browse a local `.ttf`/`.otf` file, installing to Windows Fonts or falling back to Lipi's local cache.
-- **Add Text (`Add Text`)** — click directly on the page to type inline, or type in the toolbar to place formatted text with a live cursor preview.
+- **Add Text (`Add Text`)** — click directly on the page to type inline, or type in the toolbar to place formatted text with a live cursor preview. Clicking outside a non-empty text box commits cleanly without spawning a new box (blank boxes still let you reposition).
+- **Click-to-Edit Added &amp; Edited Text** — clicking any text added or edited by Lipi PDF Editor (both live in the current session and after saving &amp; reopening, including on image-based pages) immediately activates **Edit Text** mode with full formatting controls.
+- **One-Click Delete for Selected Text** — a red **Delete** button appears right before `Added Text` / font label in the formatting bar to remove the selected text box (with Undo/Revert support and zero unused font embedding when deleting PDF text runs).
 - **Shared Formatting Toolbar** (works in both `Edit Text` and `Add Text`):
   - **Style presets** (`Normal text`, `Title`, `Subtitle`, `Heading 1`, `Heading 2`, `Heading 3`) with live-scaled previews
   - **Searchable font family picker** across installed Windows & cached fonts
@@ -68,6 +71,10 @@ Browse all installers: [github.com/n2roy/lipi_pdf_editor/tree/master/installer](
   - Vibrance
   - Hue/Saturation (`Ctrl+U`)
   - Color Balance (`Ctrl+B`)
+
+### Shapes &amp; Vector Drawing
+- **Add Shape (`Add Shape`)** — 7-column visual gallery next to **Insert Image** with **23 crisp vector shapes**: Line, Curve, Oval, Rectangle, Rounded Rect, Polygon, Triangle, Right Triangle, Diamond, Pentagon, Hexagon, Right/Left/Up/Down Arrows, 4/5/6-Point Stars, Rounded/Oval/Cloud Callouts, Heart, and Lightning.
+- **Full Shape Editing &amp; Vector PDF Export** — drag to draw (`Shift` locks proportion or snaps `Line` to 45°), click to insert at a default size, swap shape type live, adjust **stroke color &amp; width**, toggle **fill color**, set **opacity (0–100%)**, resize with 8 rotated handles, rotate from outside corners (`Shift` snaps 15°), **Copy to All Pages**, or delete (`Delete Shape` / `×` / `Del`). Exports as sharp, infinitely scalable PDF vectors with transparency.
 
 ### Annotation & Painting Tools
 - **Highlight** — translucent highlighter with soft partial erasing via the Eraser tool.
@@ -112,16 +119,16 @@ Browse all installers: [github.com/n2roy/lipi_pdf_editor/tree/master/installer](
 | `Page Up` / `Page Down` | Previous / Next page |
 | `[` / `]` | Decrease / Increase brush, clone, or eraser size |
 | `Ctrl+L` / `Ctrl+M` / `Ctrl+U` / `Ctrl+B` | Levels / Curves / Hue-Saturation / Color Balance (when an image is selected) |
-| `Arrow Keys` (`Shift` for 10 pt) | Nudge selected image |
-| `Delete` / `Backspace` | Delete selected image |
-| `Enter` / `Ctrl+Enter` | Commit active text edit / adjustment or unselect image |
+| `Arrow Keys` (`Shift` for 10 pt) | Nudge selected image or shape |
+| `Delete` / `Backspace` | Delete selected image or shape |
+| `Enter` / `Ctrl+Enter` | Commit active text edit / adjustment or unselect image / shape |
 | `Esc` | Cancel active edit, color picker, or dialog |
 
 ---
 
 ## Installation (Windows)
 
-Download and run [**LipiPDFEditor-Setup-1.0.3.exe (Latest)**](https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.3.exe) (or pick a version from the [Download table](#download-windows-installer) at the top):
+Download and run [**LipiPDFEditor-Setup-1.0.4.exe (Latest)**](https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.4.exe) (or pick a version from the [Download table](#download-windows-installer) at the top):
 - Optional Desktop and Start Menu shortcuts with the Lipi app icon
 - Adds **Open with Lipi PDF Editor** to the `.pdf` right-click menu
 - Registers Lipi PDF Editor in Windows **Open With** and **Default Apps**
@@ -146,7 +153,7 @@ cargo test
 # Build optimized release binary (target\release\lipi_pdf_editor.exe)
 cargo build --release
 
-# Build release binary + Windows installer (installer\LipiPDFEditor-Setup-1.0.3.exe)
+# Build release binary + Windows installer (installer\LipiPDFEditor-Setup-1.0.4.exe)
 powershell -NoProfile -ExecutionPolicy Bypass -File installer\build_installer.ps1
 ```
 
@@ -172,6 +179,7 @@ src/
 ├── pdf_text_edit.rs    # PDF text extraction, operator stripping & Type0 TTF embedding
 ├── pdf_doc.rs          # Document model, re-editable save/bake pipeline, page operations
 ├── renderer.rs         # Cached hayro page & thumbnail renderer + live preview overrides
+├── shapes.rs           # 23 vector shapes, gallery icons, triangulation, hit-testing & PDF ops
 ├── image_adjust.rs     # Photoshop-style pixel adjustment pipeline
 ├── image_adjust_ui.rs  # Adjustment dialogs, histogram, and Curves spline editor
 ├── print_dialog.rs     # In-app Windows print dialog & .NET PrintDocument worker
