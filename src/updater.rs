@@ -12,6 +12,10 @@ pub const GITHUB_REPO_URL: &str = "https://github.com/n2roy/lipi_pdf_editor";
 pub const GITHUB_RELEASES_PAGE_URL: &str = "https://github.com/n2roy/lipi_pdf_editor/releases";
 const GITHUB_LATEST_RELEASE_API: &str =
     "https://api.github.com/repos/n2roy/lipi_pdf_editor/releases/latest";
+const GITHUB_INSTALLER_DIR_API: &str =
+    "https://api.github.com/repos/n2roy/lipi_pdf_editor/contents/installer?ref=master";
+const GITHUB_INSTALLER_TREE_URL: &str =
+    "https://github.com/n2roy/lipi_pdf_editor/tree/master/installer";
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -82,7 +86,30 @@ fn check_github_latest_release(current_version: &str) -> UpdateCheckResult {
             });
         }
         let body = String::from_utf8_lossy(&output.stdout);
-        parse_github_release_json(&body, current_version)
+        let release_res = parse_github_release_json(&body, current_version);
+        if matches!(release_res, UpdateCheckResult::NoReleasesYet) {
+            // Fallback: check the repository's installer/ folder directly so updates pushed
+            // to master without a published GitHub Release are still detected.
+            if let Ok(dir_out) = std::process::Command::new(curl)
+                .args([
+                    "-sSL",
+                    "--max-time",
+                    "12",
+                    "-H",
+                    "Accept: application/vnd.github+json",
+                    "-A",
+                    &ua,
+                    GITHUB_INSTALLER_DIR_API,
+                ])
+                .creation_flags(CREATE_NO_WINDOW)
+                .output()
+                && dir_out.status.success()
+            {
+                let dir_body = String::from_utf8_lossy(&dir_out.stdout);
+                return parse_github_installer_dir_json(&dir_body, current_version);
+            }
+        }
+        release_res
     }
     #[cfg(not(target_os = "windows"))]
     {
@@ -175,6 +202,59 @@ fn find_installer_asset(json: &str) -> (Option<String>, Option<String>) {
         search_from = abs + needle.len();
     }
     (None, None)
+}
+
+/// Fallback parser for GitHub `/contents/installer?ref=master` JSON array.
+/// Finds the highest `LipiPDFEditor-Setup-<version>.exe` version pushed to `installer/`.
+pub fn parse_github_installer_dir_json(json: &str, current_version: &str) -> UpdateCheckResult {
+    let mut best: Option<((u64, u64, u64), String, String, String)> = None;
+    let needle = "\"download_url\"";
+    let mut search_from = 0usize;
+
+    while let Some(rel) = json[search_from..].find(needle) {
+        let abs = search_from + rel;
+        if let Some(url) = extract_json_string(&json[abs..], "download_url") {
+            let lower = url.to_ascii_lowercase();
+            if url.starts_with("https://")
+                && lower.ends_with(".exe")
+                && let Some(file_name) = url.rsplit('/').next()
+                && let Some(ver) = extract_version_from_installer_name(file_name)
+                && let Some(tuple) = parse_semver_tuple(&ver)
+                && best.as_ref().is_none_or(|(bt, _, _, _)| tuple > *bt)
+            {
+                best = Some((tuple, ver, file_name.to_string(), url));
+            }
+        }
+        search_from = abs + needle.len();
+    }
+
+    let Some((_, latest_ver, file_name, dl_url)) = best else {
+        return UpdateCheckResult::NoReleasesYet;
+    };
+
+    if !is_newer_version(&latest_ver, current_version) {
+        return UpdateCheckResult::UpToDate {
+            current_version: current_version.to_string(),
+            latest_version: Some(latest_ver),
+        };
+    }
+
+    UpdateCheckResult::UpdateAvailable(UpdateInfo {
+        tag_name: format!("v{latest_ver}"),
+        version: latest_ver,
+        release_url: GITHUB_INSTALLER_TREE_URL.to_string(),
+        installer_url: Some(dl_url),
+        installer_name: Some(file_name),
+    })
+}
+
+fn extract_version_from_installer_name(name: &str) -> Option<String> {
+    let stem = name
+        .strip_suffix(".exe")
+        .or_else(|| name.strip_suffix(".EXE"))?;
+    let tail = stem.rsplit('-').next()?.trim();
+    parse_semver_tuple(tail)?;
+    Some(tail.trim_start_matches(['v', 'V']).to_string())
 }
 
 /// Extract the value of the first `"key": "value"` occurrence in `text`.
@@ -283,6 +363,35 @@ mod tests {
         );
         assert!(matches!(
             parse_github_release_json(sample, "1.2.0"),
+            UpdateCheckResult::UpToDate { .. }
+        ));
+    }
+
+    #[test]
+    fn falls_back_to_installer_folder_json() {
+        let dir_json = r#"[
+            {"name":"LipiPDFEditor-Setup-1.0.1.exe","download_url":"https://raw.githubusercontent.com/n2roy/lipi_pdf_editor/master/installer/LipiPDFEditor-Setup-1.0.1.exe"},
+            {"name":"LipiPDFEditor-Setup-1.0.2.exe","download_url":"https://raw.githubusercontent.com/n2roy/lipi_pdf_editor/master/installer/LipiPDFEditor-Setup-1.0.2.exe"},
+            {"name":"LipiPDFEditor-Setup-1.0.3.exe","download_url":"https://raw.githubusercontent.com/n2roy/lipi_pdf_editor/master/installer/LipiPDFEditor-Setup-1.0.3.exe"},
+            {"name":"build_installer.ps1","download_url":"https://raw.githubusercontent.com/n2roy/lipi_pdf_editor/master/installer/build_installer.ps1"}
+        ]"#;
+        match parse_github_installer_dir_json(dir_json, "1.0.2") {
+            UpdateCheckResult::UpdateAvailable(info) => {
+                assert_eq!(info.version, "1.0.3");
+                assert_eq!(
+                    info.installer_name.as_deref(),
+                    Some("LipiPDFEditor-Setup-1.0.3.exe")
+                );
+                assert!(
+                    info.installer_url
+                        .as_deref()
+                        .is_some_and(|u| u.ends_with("LipiPDFEditor-Setup-1.0.3.exe"))
+                );
+            }
+            other => panic!("expected UpdateAvailable(1.0.3), got {other:?}"),
+        }
+        assert!(matches!(
+            parse_github_installer_dir_json(dir_json, "1.0.3"),
             UpdateCheckResult::UpToDate { .. }
         ));
     }
