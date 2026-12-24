@@ -8231,6 +8231,64 @@ impl LipiApp {
             return;
         };
 
+        let dark = self.is_dark_mode;
+        let (
+            backdrop_alpha,
+            bg_fill,
+            border_col,
+            divider_col,
+            title_col,
+            body_col,
+            list_bg,
+            list_border,
+            close_hover_bg,
+            close_border,
+            pill_bg,
+            pill_hover_bg,
+            pill_border,
+            pill_text,
+            save_bg,
+            save_hover_bg,
+        ) = if dark {
+            (
+                125u8,
+                egui::Color32::from_rgb(44, 44, 44),
+                egui::Color32::from_rgb(78, 78, 78),
+                egui::Color32::from_rgb(70, 70, 70),
+                egui::Color32::from_rgb(242, 242, 242),
+                egui::Color32::from_rgb(228, 228, 228),
+                egui::Color32::from_rgb(36, 36, 36),
+                egui::Color32::from_rgb(66, 66, 66),
+                egui::Color32::from_rgb(68, 68, 68),
+                egui::Color32::from_rgb(156, 156, 156),
+                egui::Color32::TRANSPARENT,
+                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                egui::Color32::from_rgb(158, 158, 158),
+                egui::Color32::from_rgb(238, 238, 238),
+                egui::Color32::from_rgb(20, 115, 230),
+                egui::Color32::from_rgb(13, 102, 208),
+            )
+        } else {
+            (
+                70u8,
+                egui::Color32::from_rgb(248, 249, 251),
+                egui::Color32::from_rgb(205, 210, 218),
+                egui::Color32::from_rgb(218, 222, 228),
+                egui::Color32::from_rgb(24, 26, 30),
+                egui::Color32::from_rgb(42, 46, 54),
+                egui::Color32::from_rgb(238, 241, 246),
+                egui::Color32::from_rgb(210, 215, 224),
+                egui::Color32::from_rgb(230, 234, 240),
+                egui::Color32::from_rgb(168, 174, 184),
+                egui::Color32::WHITE,
+                egui::Color32::from_rgb(234, 238, 244),
+                egui::Color32::from_rgb(142, 148, 158),
+                egui::Color32::from_rgb(30, 34, 40),
+                egui::Color32::from_rgb(20, 115, 230),
+                egui::Color32::from_rgb(13, 102, 208),
+            )
+        };
+
         let screen = ctx.content_rect();
         let backdrop = ctx.layer_painter(egui::LayerId::new(
             egui::Order::Middle,
@@ -8239,7 +8297,7 @@ impl LipiApp {
         backdrop.rect_filled(
             screen,
             egui::CornerRadius::ZERO,
-            egui::Color32::from_black_alpha(120),
+            egui::Color32::from_black_alpha(backdrop_alpha),
         );
 
         enum ModalAction {
@@ -8250,76 +8308,190 @@ impl LipiApp {
         }
         let mut action = ModalAction::None;
 
-        let (heading, message, files_list, save_label, discard_label) = match &state {
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            action = ModalAction::Cancel;
+        }
+
+        let (message, files_list, save_label) = match &state {
             CloseConfirmState::SingleTab { file_name, .. } => (
-                "Save Changes Before Closing?",
-                format!("'{file_name}' has unsaved changes. Save before closing?"),
+                format!("Do you want to save the changes you made to \u{201C}{file_name}\u{201D} before closing?"),
                 Vec::new(),
                 "Save",
-                "Don't Save",
             ),
-            CloseConfirmState::ExitApp { dirty_files } => (
-                "Unsaved Changes in Open Documents",
-                "The following document(s) have unsaved changes. Save before exiting?".to_string(),
-                dirty_files.iter().map(|(_, n)| n.clone()).collect(),
-                "Save All & Exit",
-                "Don't Save & Exit",
-            ),
+            CloseConfirmState::ExitApp { dirty_files } => {
+                if dirty_files.len() == 1 {
+                    let name = &dirty_files[0].1;
+                    (
+                        format!("Do you want to save the changes you made to \u{201C}{name}\u{201D} before quitting?"),
+                        Vec::new(),
+                        "Save",
+                    )
+                } else {
+                    (
+                        format!(
+                            "Do you want to save the changes you made to these {} documents before quitting?",
+                            dirty_files.len()
+                        ),
+                        dirty_files.iter().map(|(_, n)| n.clone()).collect(),
+                        "Save All",
+                    )
+                }
+            }
         };
 
-        egui::Window::new(heading)
-            .id(egui::Id::unique("lipi_close_confirm_modal"))
+        let modal_w = 468.0_f32;
+        let dialog_frame = egui::Frame::new()
+            .fill(bg_fill)
+            .stroke(egui::Stroke::new(1.0, border_col))
+            .corner_radius(egui::CornerRadius::same(10))
+            .shadow(egui::epaint::Shadow {
+                offset: [0, 8],
+                blur: 24,
+                spread: 2,
+                color: egui::Color32::from_black_alpha(if dark { 120 } else { 50 }),
+            })
+            .inner_margin(egui::Margin::symmetric(20, 16));
+
+        let draw_pill_btn = |ui: &mut egui::Ui,
+                             label: &str,
+                             primary: bool,
+                             min_w: f32|
+         -> bool {
+            let font = egui::FontId::proportional(13.5);
+            let galley = ui.painter().layout_no_wrap(
+                label.to_string(),
+                font,
+                if primary { egui::Color32::WHITE } else { pill_text },
+            );
+            let w = (galley.size().x + 34.0).max(min_w);
+            let h = 32.0;
+            let (rect, resp) = ui.allocate_exact_size(egui::vec2(w, h), egui::Sense::click());
+            let radius = egui::CornerRadius::same(16);
+            if primary {
+                let fill = if resp.hovered() { save_hover_bg } else { save_bg };
+                ui.painter().rect_filled(rect, radius, fill);
+            } else {
+                let fill = if resp.hovered() { pill_hover_bg } else { pill_bg };
+                ui.painter().rect_filled(rect, radius, fill);
+                ui.painter().rect_stroke(
+                    rect,
+                    radius,
+                    egui::Stroke::new(1.2, pill_border),
+                    egui::StrokeKind::Inside,
+                );
+            }
+            let text_pos = egui::pos2(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            );
+            ui.painter().galley(
+                text_pos,
+                galley,
+                if primary { egui::Color32::WHITE } else { pill_text },
+            );
+            resp.clicked()
+        };
+
+        egui::Area::new(egui::Id::unique("lipi_close_confirm_modal"))
             .order(egui::Order::Foreground)
-            .collapsible(false)
-            .resizable(false)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
-            .fixed_size(egui::vec2(420.0, 0.0))
             .show(ctx, |ui| {
-                ui.add_space(4.0);
-                ui.label(message);
-                if !files_list.is_empty() {
-                    ui.add_space(6.0);
-                    egui::Frame::new()
-                        .fill(if self.is_dark_mode {
-                            egui::Color32::from_rgb(38, 42, 50)
-                        } else {
-                            egui::Color32::from_rgb(240, 243, 248)
-                        })
-                        .corner_radius(egui::CornerRadius::same(4))
-                        .inner_margin(egui::Margin::same(8))
-                        .show(ui, |ui| {
-                            for name in &files_list {
-                                ui.label(format!("• {name}"));
+                dialog_frame.show(ui, |ui| {
+                    ui.set_width(modal_w - 40.0);
+
+                    // Header row: Bold "Unsaved changes" + rounded-square close "×" button.
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Unsaved changes")
+                                .size(17.5)
+                                .strong()
+                                .color(title_col),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let (x_rect, x_resp) =
+                                ui.allocate_exact_size(egui::vec2(26.0, 26.0), egui::Sense::click());
+                            let x_radius = egui::CornerRadius::same(5);
+                            if x_resp.hovered() {
+                                ui.painter().rect_filled(x_rect, x_radius, close_hover_bg);
+                            }
+                            ui.painter().rect_stroke(
+                                x_rect,
+                                x_radius,
+                                egui::Stroke::new(1.0, close_border),
+                                egui::StrokeKind::Inside,
+                            );
+                            let c = x_rect.center();
+                            let d = 4.2;
+                            let x_stroke = egui::Stroke::new(1.3, title_col);
+                            ui.painter().line_segment(
+                                [egui::pos2(c.x - d, c.y - d), egui::pos2(c.x + d, c.y + d)],
+                                x_stroke,
+                            );
+                            ui.painter().line_segment(
+                                [egui::pos2(c.x + d, c.y - d), egui::pos2(c.x - d, c.y + d)],
+                                x_stroke,
+                            );
+                            if x_resp.on_hover_text("Cancel").clicked() {
+                                action = ModalAction::Cancel;
                             }
                         });
-                }
-                ui.add_space(12.0);
-                ui.horizontal(|ui| {
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(save_label).color(egui::Color32::WHITE),
-                            )
-                            .fill(egui::Color32::from_rgb(34, 118, 210)),
+                    });
+
+                    // Subtle horizontal divider.
+                    ui.add_space(10.0);
+                    let div_y = ui.cursor().top();
+                    let div_rect = ui.max_rect();
+                    ui.painter().line_segment(
+                        [
+                            egui::pos2(div_rect.left(), div_y),
+                            egui::pos2(div_rect.right(), div_y),
+                        ],
+                        egui::Stroke::new(1.0, divider_col),
+                    );
+                    ui.add_space(14.0);
+
+                    // Body message matching the clean Photoshop-style confirmation text.
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(message).size(13.5).color(body_col),
                         )
-                        .clicked()
-                    {
-                        action = ModalAction::Save;
+                        .wrap(),
+                    );
+
+                    if !files_list.is_empty() {
+                        ui.add_space(8.0);
+                        egui::Frame::new()
+                            .fill(list_bg)
+                            .stroke(egui::Stroke::new(1.0, list_border))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(10, 7))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                for name in &files_list {
+                                    ui.label(
+                                        egui::RichText::new(format!("•  {name}"))
+                                            .size(12.5)
+                                            .color(body_col),
+                                    );
+                                }
+                            });
                     }
-                    if ui
-                        .add(
-                            egui::Button::new(
-                                egui::RichText::new(discard_label).color(egui::Color32::WHITE),
-                            )
-                            .fill(egui::Color32::from_rgb(165, 42, 42)),
-                        )
-                        .clicked()
-                    {
-                        action = ModalAction::DontSave;
-                    }
-                    if ui.button("Cancel").clicked() {
-                        action = ModalAction::Cancel;
-                    }
+
+                    ui.add_space(20.0);
+
+                    // Right-aligned pill buttons: [Don't Save] [Cancel] [Save]
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 8.0;
+                        if draw_pill_btn(ui, save_label, true, 92.0) {
+                            action = ModalAction::Save;
+                        }
+                        if draw_pill_btn(ui, "Cancel", false, 92.0) {
+                            action = ModalAction::Cancel;
+                        }
+                        if draw_pill_btn(ui, "Don't Save", false, 98.0) {
+                            action = ModalAction::DontSave;
+                        }
+                    });
                 });
             });
 

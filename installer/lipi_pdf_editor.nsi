@@ -1,5 +1,5 @@
 ; Lipi PDF Editor Windows Installer (NSIS v3)
-; Builds: installer/LipiPDFEditor-Setup-1.0.2.exe
+; Builds: installer/LipiPDFEditor-Setup-1.0.3.exe
 
 Unicode true
 SetCompressor /SOLID lzma
@@ -8,7 +8,7 @@ SetCompressor /SOLID lzma
 !include "FileFunc.nsh"
 
 !define APP_NAME "Lipi PDF Editor"
-!define APP_VERSION "1.0.2"
+!define APP_VERSION "1.0.3"
 !define APP_PUBLISHER "Lipi PDF Editor"
 !define APP_EXE "lipi_pdf_editor.exe"
 !define APP_PROGID "LipiPDFEditor.pdf"
