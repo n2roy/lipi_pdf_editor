@@ -50,7 +50,7 @@ use crate::signature::{
 };
 use crate::updater::{
     CURRENT_VERSION, DEVELOPER_NAME, GITHUB_PROFILE_URL, GITHUB_RELEASES_PAGE_URL,
-    GITHUB_REPO_URL, UpdateCheckResult, UpdateDownloadResult, UpdateInfo,
+    GITHUB_REPO_URL, UpdateCheckResult, UpdateDownloadResult, UpdateInfo, is_newer_version,
     launch_silent_update_and_relaunch, spawn_update_check, spawn_update_download,
 };
 use crate::text_format::{
@@ -725,6 +725,19 @@ impl LipiApp {
                 app.show_default_pdf_prompt = true;
             }
         }
+
+        // After an update finishes and relaunches (either via the one-shot updater flag or by
+        // detecting CURRENT_VERSION > last_seen_version), open the About ("?") window once.
+        let just_updated_flag = take_just_updated_flag();
+        let prev_version = load_last_seen_version();
+        let upgraded_version = prev_version
+            .as_deref()
+            .is_some_and(|prev| is_newer_version(CURRENT_VERSION, prev));
+        if just_updated_flag || upgraded_version {
+            app.show_about_modal = true;
+            app.set_status(format!("Updated to Lipi PDF Editor v{CURRENT_VERSION}"), false);
+        }
+        save_last_seen_version(CURRENT_VERSION);
 
         // Only auto-check GitHub Releases at startup when the user explicitly opted in.
         if app.check_updates_at_startup {
@@ -14614,6 +14627,26 @@ fn load_skipped_update_version() -> Option<String> {
 
 fn save_skipped_update_version(version: Option<&str>) {
     write_pref_string("skipped_update_version", version);
+}
+
+fn load_last_seen_version() -> Option<String> {
+    read_pref_string("last_seen_version")
+}
+
+fn save_last_seen_version(version: &str) {
+    write_pref_string("last_seen_version", Some(version));
+}
+
+fn take_just_updated_flag() -> bool {
+    let flag_path = std::env::temp_dir()
+        .join("lipi_pdf_updates")
+        .join("just_updated.flag");
+    if flag_path.is_file() {
+        let _ = std::fs::remove_file(&flag_path);
+        true
+    } else {
+        false
+    }
 }
 
 fn load_check_updates_at_startup() -> bool {

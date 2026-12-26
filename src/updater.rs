@@ -263,6 +263,7 @@ pub fn launch_silent_update_and_relaunch(installer_path: &Path) -> Result<(), St
         let update_dir = std::env::temp_dir().join("lipi_pdf_updates");
         std::fs::create_dir_all(&update_dir)
             .map_err(|e| format!("Failed to prepare updater directory: {e}"))?;
+        let update_dir_str = ps_escape(&update_dir.to_string_lossy());
         let log_path = update_dir.join("update.log");
         let log_str = ps_escape(&log_path.to_string_lossy());
 
@@ -304,6 +305,9 @@ pub fn launch_silent_update_and_relaunch(installer_path: &Path) -> Result<(), St
                  (Join-Path ${{env:ProgramFiles(x86)}} 'Lipi PDF Editor\\lipi_pdf_editor.exe')\n\
              )\n\
              $launch = $candidates | Where-Object {{ $_ -and (Test-Path -LiteralPath $_) }} | Select-Object -First 1\n\
+             if ($exitCode -eq 0) {{\n\
+                 New-Item -ItemType File -Path (Join-Path '{update_dir_str}' 'just_updated.flag') -Force | Out-Null\n\
+             }}\n\
              if ($launch) {{\n\
                  Write-Log \"Relaunching $launch\"\n\
                  Start-Process -FilePath $launch -ErrorAction SilentlyContinue\n\
