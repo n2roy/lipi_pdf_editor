@@ -17,6 +17,8 @@ const GITHUB_INSTALLER_DIR_API: &str =
     "https://api.github.com/repos/n2roy/lipi_pdf_editor/contents/installer?ref=master";
 const GITHUB_INSTALLER_TREE_URL: &str =
     "https://github.com/n2roy/lipi_pdf_editor/tree/master/installer";
+const GITHUB_README_RAW_URL: &str =
+    "https://raw.githubusercontent.com/n2roy/lipi_pdf_editor/master/README.md";
 #[cfg(target_os = "windows")]
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
@@ -27,6 +29,8 @@ pub struct UpdateInfo {
     pub release_url: String,
     pub installer_url: Option<String>,
     pub installer_name: Option<String>,
+    /// Release notes shown in the "New Update is Available" dialog before downloading.
+    pub notes: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -240,13 +244,13 @@ fn contains_ascii_bytes(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|w| w == needle)
 }
 
-/// Spawn a detached hidden helper script that waits for this process to exit, runs the
-/// downloaded installer silently with zero prompts, and automatically relaunches the app.
+/// Spawn a hidden helper script that waits for this process to exit, runs the downloaded
+/// installer silently (requesting UAC elevation when required by Program Files installs),
+/// logs progress to `%TEMP%\lipi_pdf_updates\update.log`, and relaunches the app.
 pub fn launch_silent_update_and_relaunch(installer_path: &Path) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
-        const DETACHED_PROCESS: u32 = 0x0000_0008;
 
         let pid = std::process::id();
         let current_exe = std::env::current_exe()
@@ -256,40 +260,73 @@ pub fn launch_silent_update_and_relaunch(installer_path: &Path) -> Result<(), St
         let ps_escape = |s: &str| s.replace('\'', "''");
         let inst_str = ps_escape(&installer_path.to_string_lossy());
         let exe_str = ps_escape(&current_exe.to_string_lossy());
+        let update_dir = std::env::temp_dir().join("lipi_pdf_updates");
+        std::fs::create_dir_all(&update_dir)
+            .map_err(|e| format!("Failed to prepare updater directory: {e}"))?;
+        let log_path = update_dir.join("update.log");
+        let log_str = ps_escape(&log_path.to_string_lossy());
 
+        // NOTE: Do NOT combine CREATE_NO_WINDOW with DETACHED_PROCESS (conflicting Win32 flags
+        // that cause silent launch failures). Pass -Verb RunAs so Program Files NSIS/Inno
+        // installers properly elevate via UAC instead of silently failing with exit error 740.
         let script = format!(
-            "$ErrorActionPreference = 'SilentlyContinue'\n\
+            "$ErrorActionPreference = 'Continue'\n\
+             $log = '{log_str}'\n\
+             function Write-Log($m) {{ Add-Content -LiteralPath $log -Value \"$(Get-Date -Format o) $m\" -ErrorAction SilentlyContinue }}\n\
+             Write-Log \"Updater started for PID {pid}\"\n\
              $targetPid = {pid}\n\
              for ($i = 0; $i -lt 120; $i++) {{\n\
                  if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}\n\
                  Start-Sleep -Milliseconds 250\n\
              }}\n\
+             Start-Sleep -Milliseconds 450\n\
              $installer = '{inst_str}'\n\
-             $proc = Start-Process -FilePath $installer -ArgumentList '{args}' -Wait -PassThru -WindowStyle Hidden\n\
+             Write-Log \"Running installer: $installer {args}\"\n\
+             $exitCode = -1\n\
+             try {{\n\
+                 $proc = Start-Process -FilePath $installer -ArgumentList '{args}' -Verb RunAs -Wait -PassThru -ErrorAction Stop\n\
+                 $exitCode = $proc.ExitCode\n\
+                 Write-Log \"Installer finished with exit code $exitCode\"\n\
+             }} catch {{\n\
+                 Write-Log \"Elevated install failed: $($_.Exception.Message)\"\n\
+                 try {{\n\
+                     $proc = Start-Process -FilePath $installer -ArgumentList '{args}' -Wait -PassThru -ErrorAction Stop\n\
+                     $exitCode = $proc.ExitCode\n\
+                     Write-Log \"Fallback install finished with exit code $exitCode\"\n\
+                 }} catch {{\n\
+                     Write-Log \"Fallback install failed: $($_.Exception.Message)\"\n\
+                 }}\n\
+             }}\n\
+             Start-Sleep -Milliseconds 400\n\
              $candidates = @(\n\
                  '{exe_str}',\n\
                  (Join-Path $env:ProgramFiles 'Lipi PDF Editor\\lipi_pdf_editor.exe'),\n\
                  (Join-Path ${{env:ProgramFiles(x86)}} 'Lipi PDF Editor\\lipi_pdf_editor.exe')\n\
              )\n\
-             $launch = $candidates | Where-Object {{ $_ -and (Test-Path $_) }} | Select-Object -First 1\n\
+             $launch = $candidates | Where-Object {{ $_ -and (Test-Path -LiteralPath $_) }} | Select-Object -First 1\n\
              if ($launch) {{\n\
-                 Start-Process -FilePath $launch\n\
+                 Write-Log \"Relaunching $launch\"\n\
+                 Start-Process -FilePath $launch -ErrorAction SilentlyContinue\n\
+             }} else {{\n\
+                 Write-Log \"Could not find lipi_pdf_editor.exe to relaunch\"\n\
              }}\n\
-             Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue\n\
+             if ($exitCode -eq 0) {{\n\
+                 Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue\n\
+             }}\n\
              Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n"
         );
 
-        let script_path = std::env::temp_dir()
-            .join("lipi_pdf_updates")
-            .join("apply_update.ps1");
-        if let Some(parent) = script_path.parent() {
-            std::fs::create_dir_all(parent)
-                .map_err(|e| format!("Failed to prepare updater directory: {e}"))?;
-        }
+        let script_path = update_dir.join("apply_update.ps1");
         std::fs::write(&script_path, script)
             .map_err(|e| format!("Failed to write updater script: {e}"))?;
 
-        std::process::Command::new("powershell.exe")
+        let ps_exe = if Path::new(r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe").is_file() {
+            r"C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe"
+        } else {
+            "powershell.exe"
+        };
+
+        std::process::Command::new(ps_exe)
             .args([
                 "-NoProfile",
                 "-ExecutionPolicy",
@@ -299,7 +336,7 @@ pub fn launch_silent_update_and_relaunch(installer_path: &Path) -> Result<(), St
                 "-File",
                 &script_path.to_string_lossy(),
             ])
-            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .creation_flags(CREATE_NO_WINDOW)
             .spawn()
             .map_err(|e| format!("Failed to launch updater helper: {e}"))?;
         Ok(())
@@ -367,7 +404,19 @@ fn check_github_latest_release(current_version: &str) -> UpdateCheckResult {
                 && dir_out.status.success()
             {
                 let dir_body = String::from_utf8_lossy(&dir_out.stdout);
-                return parse_github_installer_dir_json(&dir_body, current_version);
+                let mut res = parse_github_installer_dir_json(&dir_body, current_version);
+                if let UpdateCheckResult::UpdateAvailable(ref mut info) = res
+                    && info.notes.is_none()
+                    && let Ok(readme_out) = std::process::Command::new(curl)
+                        .args(["-sSL", "--max-time", "8", "-A", &ua, GITHUB_README_RAW_URL])
+                        .creation_flags(CREATE_NO_WINDOW)
+                        .output()
+                    && readme_out.status.success()
+                {
+                    let readme = String::from_utf8_lossy(&readme_out.stdout);
+                    info.notes = extract_readme_notes_for_version(&readme, &info.version);
+                }
+                return res;
             }
         }
         release_res
@@ -412,12 +461,16 @@ pub fn parse_github_release_json(json: &str, current_version: &str) -> UpdateChe
     }
 
     let (installer_name, installer_url) = find_installer_asset(trimmed);
+    let notes = extract_json_string(trimmed, "body")
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
     UpdateCheckResult::UpdateAvailable(UpdateInfo {
         version: clean_latest,
         tag_name,
         release_url,
         installer_url,
         installer_name,
+        notes,
     })
 }
 
@@ -506,7 +559,32 @@ pub fn parse_github_installer_dir_json(json: &str, current_version: &str) -> Upd
         release_url: GITHUB_INSTALLER_TREE_URL.to_string(),
         installer_url: Some(dl_url),
         installer_name: Some(file_name),
+        notes: None,
     })
+}
+
+/// Extract clean release notes for `version` (e.g. `"1.0.6"`) from the Markdown download table
+/// in `README.md`, stripping simple HTML tags and bold markers for readable display in the modal.
+pub fn extract_readme_notes_for_version(readme: &str, version: &str) -> Option<String> {
+    let needle = format!("v{version}");
+    for line in readme.lines() {
+        let t = line.trim();
+        if !t.starts_with('|') || !t.contains(&needle) {
+            continue;
+        }
+        let cols: Vec<&str> = t.split('|').map(str::trim).collect();
+        if cols.len() >= 5 && cols[1].contains(&needle) {
+            let cleaned = cols[4]
+                .replace("&amp;", "&")
+                .replace("**", "")
+                .replace('`', "");
+            let trimmed = cleaned.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_string());
+            }
+        }
+    }
+    None
 }
 
 fn extract_version_from_installer_name(name: &str) -> Option<String> {
@@ -670,5 +748,30 @@ mod tests {
         assert!(contains_ascii_bytes(b"xxInno Setupxx", b"Inno Setup"));
         assert!(contains_ascii_bytes(b"xxNullsoftxx", b"Nullsoft"));
         assert!(!contains_ascii_bytes(b"plain binary", b"Inno Setup"));
+    }
+
+    #[test]
+    fn extracts_release_notes_from_json_and_readme_table() {
+        let sample = r#"{
+            "tag_name": "v1.0.6",
+            "html_url": "https://github.com/n2roy/lipi_pdf_editor/releases/tag/v1.0.6",
+            "body": "Added **Compress PDF** tool\nFixed updater elevation",
+            "assets": []
+        }"#;
+        match parse_github_release_json(sample, "1.0.5") {
+            UpdateCheckResult::UpdateAvailable(info) => {
+                assert!(
+                    info.notes
+                        .as_deref()
+                        .is_some_and(|n| n.contains("Compress PDF") && n.contains("elevation"))
+                );
+            }
+            other => panic!("expected UpdateAvailable, got {other:?}"),
+        }
+
+        let readme = "| **v1.0.6 (Latest)** | [LipiPDFEditor-Setup-1.0.6.exe](url) | 6.26 MB | Added **Compress PDF** &amp; `Unlock PDF` |\n";
+        let notes = extract_readme_notes_for_version(readme, "1.0.6").expect("readme notes");
+        assert_eq!(notes, "Added Compress PDF & Unlock PDF");
+        assert!(extract_readme_notes_for_version(readme, "9.9.9").is_none());
     }
 }

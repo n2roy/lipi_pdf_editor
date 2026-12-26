@@ -34,6 +34,9 @@ pub enum IconKind {
     Print,
     Help,
     Unlock,
+    Compress,
+    Search,
+    Insert,
 }
 
 /// Draw a selectable toolbar button with a crisp left-aligned vector icon.
@@ -538,6 +541,42 @@ pub fn paint_icon(
                 pt(9.5, 4.0),
             ];
             p.add(egui::Shape::line(shackle, stroke));
+        }
+        IconKind::Compress => {
+            // Crisp document shrink / inward-arrows icon for Compress PDF.
+            let box_rect = egui::Rect::from_min_max(pt(4.2, 4.2), pt(9.8, 9.8));
+            p.rect_stroke(box_rect, egui::CornerRadius::same(1), thin, egui::StrokeKind::Inside);
+            // Inward corner arrows pointing into the box.
+            p.line_segment([pt(1.5, 1.5), pt(4.0, 4.0)], stroke);
+            p.line_segment([pt(4.0, 2.2), pt(4.0, 4.0)], thin);
+            p.line_segment([pt(2.2, 4.0), pt(4.0, 4.0)], thin);
+
+            p.line_segment([pt(12.5, 1.5), pt(10.0, 4.0)], stroke);
+            p.line_segment([pt(10.0, 2.2), pt(10.0, 4.0)], thin);
+            p.line_segment([pt(11.8, 4.0), pt(10.0, 4.0)], thin);
+
+            p.line_segment([pt(1.5, 12.5), pt(4.0, 10.0)], stroke);
+            p.line_segment([pt(4.0, 11.8), pt(4.0, 10.0)], thin);
+            p.line_segment([pt(2.2, 10.0), pt(4.0, 10.0)], thin);
+
+            p.line_segment([pt(12.5, 12.5), pt(10.0, 10.0)], stroke);
+            p.line_segment([pt(10.0, 11.8), pt(10.0, 10.0)], thin);
+            p.line_segment([pt(11.8, 10.0), pt(10.0, 10.0)], thin);
+        }
+        IconKind::Search => {
+            // Crisp magnifying glass icon for Search / Ctrl+F.
+            p.circle_stroke(pt(6.1, 6.1), 3.9 * u, stroke);
+            p.line_segment(
+                [pt(9.0, 9.0), pt(12.3, 12.3)],
+                egui::Stroke::new((1.65 * u).max(1.1), color),
+            );
+        }
+        IconKind::Insert => {
+            // Crisp rounded square with centered "+" for the Insert dropdown menu.
+            let frame = egui::Rect::from_min_max(pt(2.0, 2.0), pt(12.0, 12.0));
+            p.rect_stroke(frame, egui::CornerRadius::same(2), thin, egui::StrokeKind::Inside);
+            p.line_segment([pt(7.0, 4.0), pt(7.0, 10.0)], stroke);
+            p.line_segment([pt(4.0, 7.0), pt(10.0, 7.0)], stroke);
         }
     }
 }

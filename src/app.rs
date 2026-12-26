@@ -8,6 +8,10 @@ use eframe::egui::epaint::text::{FontData, FontFamily, FontInsert, FontPriority,
 use hayro::vello_cpu::Pixmap;
 use hayro::vello_cpu::peniko::ImageAlphaType;
 
+use crate::compress::{
+    CompressJobEvent, CompressModalState, CompressSettings, compressed_copy_path, format_file_size,
+    spawn_compress_job, spawn_compress_preview,
+};
 use crate::font_manager::{
     FontIndex, FontSearchOutcome, FontSource, InstallResult, InstallTarget, InstalledFont,
     download_and_validate_font, fallback_search_links, install_font_bytes, open_url_in_browser,
@@ -22,6 +26,12 @@ use crate::image_adjust::{
 };
 use crate::image_adjust_ui::{
     ActiveAdjustmentDialog, DialogOutcome, MAX_ADJUST_PREVIEW_DIM, show_adjustment_window,
+};
+use crate::ocr_search::{
+    DocSearchCache, OcrCompletionAction, OcrJobEvent, OcrModalState, SearchBarState,
+    TextCursorPos, TextInspectResult, cursor_pos_at, inspect_document_text,
+    merge_live_annotations_into_search_data, nearest_cursor_pos, page_full_selection,
+    spawn_ocr_index_job, text_selection_rects, text_selection_string,
 };
 use crate::pdf_doc::{
     Annotation, HighlightAnnotation, HighlightMask, ImageAnnotation, ImageBlendMode,
@@ -101,7 +111,7 @@ impl ToolMode {
         match self {
             Self::Select => "Select / View",
             Self::EditText => "Edit Text",
-            Self::AddText => "Add Text",
+            Self::AddText => "Insert Text",
             Self::Highlight => "Highlight",
             Self::InsertImage => "Insert Image",
             Self::AddShape => "Add Shape",
@@ -407,7 +417,17 @@ struct ParkedDocument {
     show_pages_panel: bool,
     show_metadata: bool,
     show_signatures_window: bool,
+    search_cache: DocSearchCache,
+    search_bar: SearchBarState,
     status_message: Option<(String, bool)>,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct OcrTextSelection {
+    page_index: usize,
+    anchor: TextCursorPos,
+    end: TextCursorPos,
+    dragging: bool,
 }
 
 enum CloseConfirmState {
@@ -443,6 +463,12 @@ pub struct LipiApp {
     dont_ask_default_pdf: bool,
     recent_files: Vec<PathBuf>,
     print_modal: Option<PrintModalState>,
+    compress_modal: Option<CompressModalState>,
+    search_cache: DocSearchCache,
+    search_bar: SearchBarState,
+    ocr_modal: Option<OcrModalState>,
+    ocr_selection: Option<OcrTextSelection>,
+    pending_scroll_to_match: bool,
     show_about_modal: bool,
     check_updates_at_startup: bool,
     update_check_rx: Option<mpsc::Receiver<UpdateCheckResult>>,
@@ -451,6 +477,8 @@ pub struct LipiApp {
     update_download_rx: Option<mpsc::Receiver<UpdateDownloadResult>>,
     update_downloading_version: Option<String>,
     pending_ready_update: Option<(UpdateInfo, PathBuf)>,
+    pending_update_prompt: Option<UpdateInfo>,
+    skipped_update_version: Option<String>,
     update_download_error: Option<String>,
 
     // Active document state
@@ -590,6 +618,12 @@ impl LipiApp {
             dont_ask_default_pdf: false,
             recent_files: load_recent_files(),
             print_modal: None,
+            compress_modal: None,
+            search_cache: DocSearchCache::default(),
+            search_bar: SearchBarState::default(),
+            ocr_modal: None,
+            ocr_selection: None,
+            pending_scroll_to_match: false,
             show_about_modal: false,
             check_updates_at_startup: load_check_updates_at_startup(),
             update_check_rx: None,
@@ -598,6 +632,8 @@ impl LipiApp {
             update_download_rx: None,
             update_downloading_version: None,
             pending_ready_update: None,
+            pending_update_prompt: None,
+            skipped_update_version: load_skipped_update_version(),
             update_download_error: None,
             doc: None,
             renderer: PdfRenderer::new(),
@@ -1164,6 +1200,8 @@ impl LipiApp {
             show_pages_panel: self.show_pages_panel,
             show_metadata: self.show_metadata,
             show_signatures_window: self.show_signatures_window,
+            search_cache: std::mem::take(&mut self.search_cache),
+            search_bar: std::mem::take(&mut self.search_bar),
             status_message: self.status_message.take(),
         };
         self.parked_tabs.push(parked);
@@ -1212,6 +1250,8 @@ impl LipiApp {
         self.show_pages_panel = parked.show_pages_panel;
         self.show_metadata = parked.show_metadata;
         self.show_signatures_window = parked.show_signatures_window;
+        self.search_cache = parked.search_cache;
+        self.search_bar = parked.search_bar;
         self.status_message = parked.status_message;
         true
     }
@@ -1220,8 +1260,11 @@ impl LipiApp {
         if self.active_tab_id == Some(target_id) {
             return;
         }
+        self.cancel_ocr_modal_if_open();
         self.park_active_document();
         self.restore_parked_document(target_id);
+        self.ocr_selection = None;
+        self.pending_scroll_to_match = false;
     }
 
     fn cycle_tab(&mut self, delta: isize) {
@@ -1304,6 +1347,11 @@ impl LipiApp {
             self.show_metadata = false;
             self.show_signatures_window = false;
             self.show_unlock_confirm = false;
+            self.cancel_ocr_modal_if_open();
+            self.search_cache.clear();
+            self.search_bar.reset();
+            self.ocr_selection = None;
+            self.pending_scroll_to_match = false;
 
             if !self.tab_order.is_empty() {
                 let fallback_idx = order_pos.min(self.tab_order.len() - 1);
@@ -1410,6 +1458,22 @@ impl LipiApp {
                 self.show_metadata = false;
                 self.show_signatures_window = false;
             self.show_unlock_confirm = false;
+            self.cancel_ocr_modal_if_open();
+            self.search_cache.clear();
+            self.search_bar.reset();
+            self.ocr_selection = None;
+            self.pending_scroll_to_match = false;
+                self.pending_scroll_to_match = false;
+                // Eagerly index vector PDFs (instant, no modal) so Select / View text selection
+                // works immediately on open; image-based PDFs wait for Select / Edit / Search click.
+                if let Some(doc_ref) = self.doc.as_ref()
+                    && let TextInspectResult::HasText(pages) = inspect_document_text(doc_ref)
+                {
+                    self.search_cache.pages = pages;
+                    self.search_cache.has_ocr_data = false;
+                    self.search_cache.index_generation =
+                        self.search_cache.index_generation.wrapping_add(1);
+                }
                 if let Some(p) = opened_path {
                     self.record_recent_file(p);
                 }
@@ -2282,6 +2346,7 @@ impl LipiApp {
                 self.active_text_edit = None;
                 self.page_text_cache = None;
                 self.image_based_notice = false;
+                self.ocr_selection = None;
                 self.selected_image_id = None;
                 self.image_drag = None;
                 self.selected_shape_id = None;
@@ -2664,6 +2729,7 @@ impl LipiApp {
             save_sc,
             save_as_sc,
             print_sc,
+            search_sc,
             close_tab_sc,
             next_tab_sc,
             prev_tab_sc,
@@ -2684,6 +2750,8 @@ impl LipiApp {
             adj_color_bal,
             pasted_image_event,
             paste_sc,
+            copy_sc,
+            select_all_sc,
             nudge_dx,
             nudge_dy,
         ) = ctx.input(|i| {
@@ -2728,6 +2796,7 @@ impl LipiApp {
                 cmd && !shift && i.key_pressed(egui::Key::S),
                 cmd && shift && i.key_pressed(egui::Key::S),
                 cmd && !shift && i.key_pressed(egui::Key::P),
+                cmd && !shift && i.key_pressed(egui::Key::F),
                 cmd && !shift && !typing && i.key_pressed(egui::Key::W),
                 cmd && !shift && i.key_pressed(egui::Key::Tab),
                 cmd && shift && i.key_pressed(egui::Key::Tab),
@@ -2749,6 +2818,8 @@ impl LipiApp {
                 cmd && !shift && !typing && i.key_pressed(egui::Key::B),
                 pasted_img,
                 paste_ev || (cmd && !shift && !typing && i.key_pressed(egui::Key::V)),
+                cmd && !shift && !typing && i.key_pressed(egui::Key::C),
+                cmd && !shift && !typing && i.key_pressed(egui::Key::A),
                 dx,
                 dy,
             )
@@ -2762,6 +2833,9 @@ impl LipiApp {
         }
         if print_sc && self.doc.is_some() {
             self.open_print_modal();
+        }
+        if search_sc {
+            self.trigger_search(ctx);
         }
         if save_as_sc {
             self.save_as_dialog();
@@ -2780,6 +2854,32 @@ impl LipiApp {
         }
         if undo_sc && self.active_adjustment.is_none() {
             self.undo_current_page();
+        }
+        if copy_sc && self.ocr_selection.is_some() {
+            self.copy_ocr_selection();
+        }
+        if select_all_sc
+            && matches!(self.tool, ToolMode::Select | ToolMode::EditText)
+            && (self.tool == ToolMode::Select || self.search_cache.ocr_completed)
+            && let Some(page) = self.search_cache.pages.get(&self.current_page)
+            && let Some((start, end)) = page_full_selection(page)
+        {
+            self.ocr_selection = Some(OcrTextSelection {
+                page_index: self.current_page,
+                anchor: start,
+                end,
+                dragging: false,
+            });
+            let sel_len = text_selection_string(page, start, end).chars().count();
+            let ro_tag = if page.from_ocr {
+                " (Read-only OCR)"
+            } else {
+                ""
+            };
+            self.set_status(
+                format!("Selected {sel_len} character(s) — press Ctrl+C to copy{ro_tag}"),
+                false,
+            );
         }
         if self.active_adjustment.is_none() && self.doc.is_some() {
             if let Some(color_img) = pasted_image_event {
@@ -2870,6 +2970,13 @@ impl LipiApp {
         if esc {
             if self.show_about_modal {
                 self.show_about_modal = false;
+            } else if self.ocr_modal.is_some() {
+                self.cancel_ocr_modal_if_open();
+            } else if self.search_bar.open {
+                self.search_bar.reset();
+                self.pending_scroll_to_match = false;
+            } else if self.ocr_selection.is_some() {
+                self.ocr_selection = None;
             } else if let Some(pm) = self.print_modal.as_ref()
                 && !matches!(pm.job_status, PrintJobStatus::Sending(_))
             {
@@ -3058,6 +3165,16 @@ impl LipiApp {
                                             ui.close();
                                             self.open_print_modal();
                                         }
+                                        if ui
+                                            .add_enabled(
+                                                has_doc,
+                                                egui::Button::new("Compress PDF..."),
+                                            )
+                                            .clicked()
+                                        {
+                                            ui.close();
+                                            self.open_compress_modal();
+                                        }
                                         ui.separator();
                                         if ui
                                             .add_enabled(
@@ -3162,13 +3279,173 @@ impl LipiApp {
 
                                 ui.separator();
 
+                                // Tool order: Select / View -> Insert ▾ (Insert Text, Insert Image, Insert Shape)
+                                // -> Edit Text -> Highlight -> Brush tools.
+                                let activate_tool = |app: &mut Self, mode: ToolMode| {
+                                    app.tool = mode;
+                                    app.drag_start_pt = None;
+                                    app.image_drag = None;
+                                    app.active_stroke = None;
+                                    app.active_eraser = None;
+                                    app.cancel_active_text_edit();
+                                    app.brush_picking_color = false;
+                                    app.clone_picking_source =
+                                        mode == ToolMode::CloneBrush
+                                            && app.clone_source_pt.is_none();
+
+                                    if mode != ToolMode::Select {
+                                        if app.active_adjustment.is_some() {
+                                            app.cancel_active_adjustment();
+                                        }
+                                        app.selected_image_id = None;
+                                        app.selected_shape_id = None;
+                                        app.shape_drag = None;
+                                    }
+                                    if !matches!(mode, ToolMode::Select | ToolMode::EditText) {
+                                        app.ocr_selection = None;
+                                    }
+                                    if mode == ToolMode::AddText && has_doc {
+                                        app.ensure_font_index();
+                                    }
+                                    if mode == ToolMode::InsertImage
+                                        && app.pending_image.is_none()
+                                        && has_doc
+                                    {
+                                        app.pick_image_for_insert();
+                                    }
+                                    if mode == ToolMode::CloneBrush
+                                        && app.clone_source_pt.is_none()
+                                        && has_doc
+                                    {
+                                        app.set_status(
+                                            "Click on the page (or Alt+Click) to set the Clone source point",
+                                            false,
+                                        );
+                                    }
+                                };
+
+                                if icon_selectable_button(
+                                    ui,
+                                    self.tool == ToolMode::Select,
+                                    true,
+                                    IconKind::Select,
+                                    ToolMode::Select.label(),
+                                )
+                                .on_hover_text(
+                                    "Select / View — select & copy text (runs offline OCR on scanned PDFs, read-only)",
+                                )
+                                .clicked()
+                                {
+                                    activate_tool(self, ToolMode::Select);
+                                    if has_doc {
+                                        self.trigger_select_view_with_ocr(&ctx);
+                                    }
+                                }
+
+                                // Insert dropdown strictly after Select / View (Insert Text, Insert Image, Insert Shape).
+                                let insert_active = matches!(
+                                    self.tool,
+                                    ToolMode::AddText | ToolMode::InsertImage | ToolMode::AddShape
+                                );
+                                let insert_color = if insert_active {
+                                    if dark {
+                                        egui::Color32::from_rgb(108, 178, 255)
+                                    } else {
+                                        egui::Color32::from_rgb(24, 102, 198)
+                                    }
+                                } else {
+                                    ui.visuals().text_color()
+                                };
+                                let mut insert_action: Option<ToolMode> = None;
+                                let mut insert_shape_pick: Option<ShapeKind> = None;
+                                icon_menu_button(
+                                    ui,
+                                    IconKind::Insert,
+                                    "Insert",
+                                    insert_color,
+                                    insert_color,
+                                    |ui| {
+                                        ui.set_min_width(178.0);
+                                        if icon_button(
+                                            ui,
+                                            true,
+                                            IconKind::AddText,
+                                            "Insert Text",
+                                        )
+                                        .on_hover_text("Click on the PDF page to insert formatted text")
+                                        .clicked()
+                                        {
+                                            insert_action = Some(ToolMode::AddText);
+                                            ui.close();
+                                        }
+                                        if icon_button(
+                                            ui,
+                                            true,
+                                            IconKind::InsertImage,
+                                            "Insert Image...",
+                                        )
+                                        .on_hover_text("Insert a PNG or JPG image onto the page")
+                                        .clicked()
+                                        {
+                                            insert_action = Some(ToolMode::InsertImage);
+                                            ui.close();
+                                        }
+                                        ui.separator();
+                                        let shape_col = ui.visuals().text_color();
+                                        let shape_menu = ui.menu_button("     Insert Shape", |ui| {
+                                            ui.set_min_width(256.0);
+                                            if let Some(kind) = render_shape_gallery_grid(
+                                                ui,
+                                                "insert_menu_shape",
+                                                self.active_shape_kind,
+                                                dark,
+                                            ) {
+                                                insert_shape_pick = Some(kind);
+                                                ui.close();
+                                            }
+                                        });
+                                        crate::icons::paint_icon(
+                                            ui.painter(),
+                                            egui::Rect::from_center_size(
+                                                egui::pos2(
+                                                    shape_menu.response.rect.left() + 12.0,
+                                                    shape_menu.response.rect.center().y,
+                                                ),
+                                                egui::vec2(14.0, 14.0),
+                                            ),
+                                            IconKind::AddShape,
+                                            shape_col,
+                                            dark,
+                                        );
+                                    },
+                                );
+                                if let Some(kind) = insert_shape_pick {
+                                    self.active_shape_kind = kind;
+                                    activate_tool(self, ToolMode::AddShape);
+                                } else if let Some(mode) = insert_action {
+                                    activate_tool(self, mode);
+                                }
+
+                                if icon_selectable_button(
+                                    ui,
+                                    self.tool == ToolMode::EditText,
+                                    true,
+                                    IconKind::EditText,
+                                    ToolMode::EditText.label(),
+                                )
+                                .on_hover_text(
+                                    "Edit PDF text — automatically runs offline OCR on scanned PDFs so text can be selected & copied",
+                                )
+                                .clicked()
+                                {
+                                    activate_tool(self, ToolMode::EditText);
+                                    if has_doc {
+                                        self.trigger_edit_text_with_ocr(&ctx);
+                                    }
+                                }
+
                                 for (mode, icon) in [
-                                    (ToolMode::Select, IconKind::Select),
-                                    (ToolMode::EditText, IconKind::EditText),
-                                    (ToolMode::AddText, IconKind::AddText),
                                     (ToolMode::Highlight, IconKind::Highlight),
-                                    (ToolMode::InsertImage, IconKind::InsertImage),
-                                    (ToolMode::AddShape, IconKind::AddShape),
                                     (ToolMode::ColorBrush, IconKind::ColorBrush),
                                     (ToolMode::CloneBrush, IconKind::CloneBrush),
                                     (ToolMode::Eraser, IconKind::Eraser),
@@ -3182,47 +3459,7 @@ impl LipiApp {
                                     )
                                     .clicked()
                                     {
-                                        self.tool = mode;
-                                        self.drag_start_pt = None;
-                                        self.image_drag = None;
-                                        self.active_stroke = None;
-                                        self.active_eraser = None;
-                                        self.cancel_active_text_edit();
-                                        self.brush_picking_color = false;
-                                        self.clone_picking_source =
-                                            mode == ToolMode::CloneBrush
-                                                && self.clone_source_pt.is_none();
-
-                                        if mode != ToolMode::Select {
-                                            if self.active_adjustment.is_some() {
-                                                self.cancel_active_adjustment();
-                                            }
-                                            self.selected_image_id = None;
-                                            self.selected_shape_id = None;
-                                            self.shape_drag = None;
-                                        }
-                                        if mode == ToolMode::EditText && has_doc {
-                                            self.ensure_font_index();
-                                            self.refresh_page_text_cache(true);
-                                        }
-                                        if mode == ToolMode::AddText && has_doc {
-                                            self.ensure_font_index();
-                                        }
-                                        if mode == ToolMode::InsertImage
-                                            && self.pending_image.is_none()
-                                            && has_doc
-                                        {
-                                            self.pick_image_for_insert();
-                                        }
-                                        if mode == ToolMode::CloneBrush
-                                            && self.clone_source_pt.is_none()
-                                            && has_doc
-                                        {
-                                            self.set_status(
-                                                "Click on the page (or Alt+Click) to set the Clone source point",
-                                                false,
-                                            );
-                                        }
+                                        activate_tool(self, mode);
                                     }
                                 }
 
@@ -3335,8 +3572,33 @@ impl LipiApp {
                                     }
                                 }
 
+                                if icon_button(ui, has_doc, IconKind::Compress, "Compress")
+                                    .on_hover_text(
+                                        "Compress PDF locally (DPI, quality, desaturate, remove shadows & noise)",
+                                    )
+                                    .clicked()
+                                {
+                                    self.open_compress_modal();
+                                }
+
                                 if icon_button(ui, has_doc, IconKind::Info, "Info").clicked() {
                                     self.show_metadata = !self.show_metadata;
+                                }
+
+                                // Strictly placed between the Info icon and the Question Mark (?) icon.
+                                if icon_selectable_button(
+                                    ui,
+                                    self.search_bar.open,
+                                    has_doc,
+                                    IconKind::Search,
+                                    "Search",
+                                )
+                                .on_hover_text(
+                                    "Search PDF text (Ctrl+F) — uses offline OCR automatically on scanned PDFs",
+                                )
+                                .clicked()
+                                {
+                                    self.trigger_search(&ctx);
                                 }
                             });
                         });
@@ -5392,6 +5654,139 @@ impl LipiApp {
                                 {
                                     self.show_signatures_window = true;
                                 }
+                            }
+                        }
+                    }
+
+                    // Draw search match highlight rectangles (yellow for all hits, orange for active hit).
+                    if self.search_bar.open && !self.search_bar.matches.is_empty() {
+                        let cur_page = self.current_page;
+                        let active_idx = self.search_bar.current_match;
+                        let zoom = self.zoom;
+                        let mut scroll_target: Option<egui::Rect> = None;
+
+                        for (idx, m) in self.search_bar.matches.iter().enumerate() {
+                            if m.page_index != cur_page {
+                                continue;
+                            }
+                            let is_active = active_idx == Some(idx);
+                            let (fill, stroke) = if is_active {
+                                (
+                                    egui::Color32::from_rgba_unmultiplied(255, 148, 0, 125),
+                                    egui::Stroke::new(
+                                        1.6,
+                                        egui::Color32::from_rgba_unmultiplied(220, 96, 0, 220),
+                                    ),
+                                )
+                            } else {
+                                (
+                                    egui::Color32::from_rgba_unmultiplied(255, 228, 45, 92),
+                                    egui::Stroke::new(
+                                        0.9,
+                                        egui::Color32::from_rgba_unmultiplied(208, 162, 0, 145),
+                                    ),
+                                )
+                            };
+                            for &[rx, ry, rw, rh] in &m.rects {
+                                let sr = egui::Rect::from_min_size(
+                                    page_origin + egui::vec2(rx * zoom, ry * zoom),
+                                    egui::vec2(rw * zoom, rh * zoom),
+                                )
+                                .expand(1.5);
+                                painter.rect_filled(sr, egui::CornerRadius::same(2), fill);
+                                painter.rect_stroke(
+                                    sr,
+                                    egui::CornerRadius::same(2),
+                                    stroke,
+                                    egui::StrokeKind::Outside,
+                                );
+                                if is_active {
+                                    scroll_target = Some(match scroll_target {
+                                        Some(prev) => prev.union(sr),
+                                        None => sr,
+                                    });
+                                }
+                            }
+                        }
+                        if self.pending_scroll_to_match
+                            && let Some(target) = scroll_target
+                        {
+                            ui.scroll_to_rect(target.expand(64.0), Some(egui::Align::Center));
+                            self.pending_scroll_to_match = false;
+                        }
+                    }
+
+                    // Draw character-level text selection highlights + floating Copy pill button.
+                    if let Some(sel) = self.ocr_selection
+                        && sel.page_index == self.current_page
+                        && let Some(txt_page) = self.search_cache.pages.get(&self.current_page)
+                    {
+                        let rects = text_selection_rects(txt_page, sel.anchor, sel.end);
+                        let from_ocr = txt_page.from_ocr;
+                        let sel_fill = egui::Color32::from_rgba_unmultiplied(52, 132, 232, 90);
+                        let mut union_sr: Option<egui::Rect> = None;
+                        for [rx, ry, rw, rh] in rects {
+                            let sr = egui::Rect::from_min_size(
+                                page_origin + egui::vec2(rx * self.zoom, ry * self.zoom),
+                                egui::vec2(rw * self.zoom, rh * self.zoom),
+                            )
+                            .expand(1.0);
+                            painter.rect_filled(sr, egui::CornerRadius::same(2), sel_fill);
+                            union_sr = Some(match union_sr {
+                                Some(u) => u.union(sr),
+                                None => sr,
+                            });
+                        }
+                        if !sel.dragging
+                            && sel.anchor != sel.end
+                            && let Some(bounds) = union_sr
+                        {
+                            let pill_pos = egui::pos2(
+                                bounds.left(),
+                                (bounds.top() - 26.0).max(page_origin.y + 4.0),
+                            );
+                            let pill_rect = egui::Rect::from_min_size(pill_pos, egui::vec2(54.0, 22.0));
+                            let pill_resp = ui.interact(
+                                pill_rect,
+                                ui.scope_id().with("ocr_sel_copy_pill"),
+                                egui::Sense::click(),
+                            );
+                            let bg = if pill_resp.hovered() {
+                                egui::Color32::from_rgb(24, 102, 198)
+                            } else {
+                                egui::Color32::from_rgb(34, 118, 210)
+                            };
+                            painter.rect_filled(pill_rect, egui::CornerRadius::same(5), bg);
+                            painter.text(
+                                pill_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "Copy",
+                                egui::FontId::proportional(11.5),
+                                egui::Color32::WHITE,
+                            );
+                            let copy_clicked = pill_resp
+                                .on_hover_text("Copy selected text (Ctrl+C)")
+                                .clicked();
+                            if from_ocr {
+                                let ro_rect = egui::Rect::from_min_size(
+                                    egui::pos2(pill_rect.right() + 4.0, pill_rect.top()),
+                                    egui::vec2(88.0, 22.0),
+                                );
+                                painter.rect_filled(
+                                    ro_rect,
+                                    egui::CornerRadius::same(5),
+                                    egui::Color32::from_rgba_unmultiplied(36, 44, 56, 215),
+                                );
+                                painter.text(
+                                    ro_rect.center(),
+                                    egui::Align2::CENTER_CENTER,
+                                    "Read-only OCR",
+                                    egui::FontId::proportional(10.5),
+                                    egui::Color32::WHITE,
+                                );
+                            }
+                            if copy_clicked {
+                                self.copy_ocr_selection();
                             }
                         }
                     }
@@ -7620,11 +8015,24 @@ impl LipiApp {
                         self.activate_edit_text_mode();
                         self.open_editor_for_run(ctx, run, None);
                     }
-                } else if primary_pressed {
-                    let page_rect = egui::Rect::from_min_size(page_origin, base_size * self.zoom);
-                    if page_rect.contains(pos) {
-                        self.selected_image_id = None;
-                        self.selected_shape_id = None;
+                    if primary_pressed {
+                        let page_rect = egui::Rect::from_min_size(page_origin, base_size * self.zoom);
+                        if page_rect.contains(pos) {
+                            self.selected_image_id = None;
+                            self.selected_shape_id = None;
+                        }
+                    }
+                    // Allow character-accurate read-only text selection on BOTH vector text PDFs
+                    // and OCR-indexed scanned PDFs right inside Select / View mode!
+                    if self.search_cache.pages.contains_key(&self.current_page) {
+                        self.handle_ocr_text_selection(
+                            ctx,
+                            painter,
+                            page_origin,
+                            pt,
+                            primary_pressed,
+                            ctx.input(|i| i.pointer.primary_down()),
+                        );
                     }
                 }
             }
@@ -7735,7 +8143,12 @@ impl eframe::App for LipiApp {
         }
 
         self.handle_drag_and_drop(&ctx);
-        if self.pending_close_confirm.is_none() && !self.show_unlock_confirm {
+        if self.pending_close_confirm.is_none()
+            && !self.show_unlock_confirm
+            && self.compress_modal.is_none()
+            && self.pending_update_prompt.is_none()
+            && self.ocr_modal.is_none()
+        {
             self.handle_shortcuts(&ctx);
         }
 
@@ -7752,8 +8165,12 @@ impl eframe::App for LipiApp {
         self.show_missing_font_modal(&ctx);
         self.show_text_color_picker_modal(&ctx);
         self.show_print_modal(&ctx);
+        self.show_compress_modal(&ctx);
+        self.poll_and_show_ocr_modal(&ctx);
+        self.show_search_overlay(&ctx);
         self.poll_update_check(&ctx);
         self.show_about_modal(&ctx);
+        self.show_update_available_modal(&ctx);
         self.show_unlock_confirm_modal(&ctx);
         self.show_close_confirm_modal(&ctx);
     }
@@ -8016,14 +8433,29 @@ impl LipiApp {
             ctx.set_cursor_icon(egui::CursorIcon::Text);
         }
 
+        let mut opened_editor = false;
         if !modal_open && clicked_pt.is_some() {
             if let Some((uid, idx, note)) = click_note {
                 self.open_editor_for_added_note(ctx, uid, idx, note);
+                opened_editor = true;
             } else if let Some((run, existing)) = click_run {
                 self.open_editor_for_run(ctx, run, existing);
-            } else if is_image_based {
-                self.image_based_notice = true;
+                opened_editor = true;
+            } else if is_image_based && !self.search_cache.ocr_completed {
+                self.trigger_edit_text_with_ocr(ctx);
             }
+        }
+
+        // After OCR runs on an image-based PDF, Edit Text lets users hover, drag-select, & copy text!
+        if self.search_cache.ocr_completed
+            && self.active_text_edit.is_none()
+            && !modal_open
+            && !opened_editor
+            && let Some(pt) = hover_pt
+        {
+            let (pressed, down) =
+                ctx.input(|i| (i.pointer.primary_pressed(), i.pointer.primary_down()));
+            self.handle_ocr_text_selection(ctx, painter, page_origin, pt, pressed, down);
         }
     }
 
@@ -8255,6 +8687,9 @@ impl LipiApp {
         let modal_open = self.text_picking_color.is_some()
             || self.text_color_modal.is_some()
             || self.print_modal.is_some()
+            || self.compress_modal.is_some()
+            || self.pending_update_prompt.is_some()
+            || self.ocr_modal.is_some()
             || self.show_unlock_confirm;
 
         // When rotated (or actively dragging a corner to rotate), edit DIRECTLY at the rotated
@@ -9341,17 +9776,27 @@ impl LipiApp {
 
             match &result {
                 UpdateCheckResult::UpdateAvailable(info) => {
-                    if info.installer_url.is_some() {
-                        // Seamlessly start downloading the installer right away with zero prompts.
-                        self.start_update_download(ctx, info.clone());
+                    let skipped = is_startup
+                        && self.skipped_update_version.as_deref() == Some(info.version.as_str());
+                    if skipped {
+                        // User previously chose "Don't remind me" for this exact version.
                     } else {
-                        self.set_status(
-                            format!("Update v{} found (no installer asset attached)", info.version),
-                            false,
-                        );
-                        if is_startup {
-                            self.show_about_modal = true;
+                        if info.installer_url.is_some() {
+                            self.set_status(
+                                format!("New update available: v{}", info.version),
+                                false,
+                            );
+                        } else {
+                            self.set_status(
+                                format!(
+                                    "Update v{} found (no installer asset attached)",
+                                    info.version
+                                ),
+                                false,
+                            );
                         }
+                        self.show_about_modal = false;
+                        self.pending_update_prompt = Some(info.clone());
                     }
                 }
                 UpdateCheckResult::UpToDate { current_version, .. } => {
@@ -9397,6 +9842,212 @@ impl LipiApp {
                     self.set_status(err, true);
                     self.show_about_modal = true;
                 }
+            }
+        }
+    }
+
+    fn show_update_available_modal(&mut self, ctx: &egui::Context) {
+        let Some(info) = self.pending_update_prompt.clone() else {
+            return;
+        };
+        let dark = self.is_dark_mode;
+        let (backdrop_alpha, bg_fill, border_col, title_col, body_col, notes_bg, notes_border) =
+            if dark {
+                (
+                    128u8,
+                    egui::Color32::from_rgb(42, 46, 54),
+                    egui::Color32::from_rgb(80, 88, 102),
+                    egui::Color32::from_rgb(242, 246, 252),
+                    egui::Color32::from_rgb(222, 228, 236),
+                    egui::Color32::from_rgb(33, 37, 45),
+                    egui::Color32::from_rgb(66, 74, 88),
+                )
+            } else {
+                (
+                    72u8,
+                    egui::Color32::from_rgb(250, 251, 253),
+                    egui::Color32::from_rgb(200, 208, 220),
+                    egui::Color32::from_rgb(22, 28, 38),
+                    egui::Color32::from_rgb(46, 54, 68),
+                    egui::Color32::from_rgb(238, 243, 250),
+                    egui::Color32::from_rgb(206, 216, 230),
+                )
+            };
+
+        let backdrop = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::unique("lipi_update_prompt_backdrop"),
+        ));
+        backdrop.rect_filled(
+            ctx.content_rect(),
+            egui::CornerRadius::ZERO,
+            egui::Color32::from_black_alpha(backdrop_alpha),
+        );
+
+        enum UpdatePromptAction {
+            None,
+            Update,
+            RemindLater,
+            DontRemind,
+        }
+        let mut action = UpdatePromptAction::None;
+        if ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            action = UpdatePromptAction::RemindLater;
+        }
+
+        let auto_check_on = self.check_updates_at_startup;
+        let has_installer = info.installer_url.is_some();
+        let notes_text = info
+            .notes
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("Bug fixes, stability improvements, and performance updates.");
+
+        egui::Area::new(egui::Id::unique("lipi_update_prompt_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(bg_fill)
+                    .stroke(egui::Stroke::new(1.0, border_col))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 2,
+                        color: egui::Color32::from_black_alpha(if dark { 125 } else { 52 }),
+                    })
+                    .inner_margin(egui::Margin::symmetric(20, 16))
+                    .show(ui, |ui| {
+                        ui.set_width(452.0);
+                        ui.horizontal(|ui| {
+                            if let Some(logo) = &self.app_logo_tex {
+                                ui.add(
+                                    egui::Image::new(logo)
+                                        .fit_to_exact_size(egui::vec2(28.0, 28.0)),
+                                );
+                            }
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "New Update is available - v{}",
+                                    info.version
+                                ))
+                                .size(17.0)
+                                .strong()
+                                .color(title_col),
+                            );
+                        });
+                        ui.add_space(6.0);
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Current version: v{CURRENT_VERSION}   →   Latest: v{}",
+                                info.version
+                            ))
+                            .size(12.0)
+                            .color(body_col),
+                        );
+                        ui.add_space(8.0);
+                        ui.label(
+                            egui::RichText::new("Update notes:")
+                                .size(12.5)
+                                .strong()
+                                .color(title_col),
+                        );
+                        ui.add_space(4.0);
+                        egui::Frame::new()
+                            .fill(notes_bg)
+                            .stroke(egui::Stroke::new(1.0, notes_border))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                egui::ScrollArea::vertical()
+                                    .max_height(150.0)
+                                    .show(ui, |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(notes_text)
+                                                    .size(12.5)
+                                                    .color(body_col),
+                                            )
+                                            .wrap(),
+                                        );
+                                    });
+                            });
+                        ui.add_space(10.0);
+                        ui.label(
+                            egui::RichText::new("Install update?")
+                                .size(13.5)
+                                .strong()
+                                .color(title_col),
+                        );
+                        ui.add_space(12.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Update").color(egui::Color32::WHITE),
+                                    )
+                                    .fill(egui::Color32::from_rgb(34, 138, 72))
+                                    .min_size(egui::vec2(86.0, 30.0)),
+                                )
+                                .clicked()
+                            {
+                                action = UpdatePromptAction::Update;
+                            }
+                            if auto_check_on {
+                                if ui
+                                    .add(
+                                        egui::Button::new("Remind me later")
+                                            .min_size(egui::vec2(110.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    action = UpdatePromptAction::RemindLater;
+                                }
+                                if ui
+                                    .add(
+                                        egui::Button::new("Don't remind me")
+                                            .min_size(egui::vec2(110.0, 30.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    action = UpdatePromptAction::DontRemind;
+                                }
+                            } else if ui
+                                .add(egui::Button::new("Cancel").min_size(egui::vec2(86.0, 30.0)))
+                                .clicked()
+                            {
+                                action = UpdatePromptAction::RemindLater;
+                            }
+                        });
+                    });
+            });
+
+        match action {
+            UpdatePromptAction::None => {}
+            UpdatePromptAction::Update => {
+                self.pending_update_prompt = None;
+                self.skipped_update_version = None;
+                save_skipped_update_version(None);
+                if has_installer {
+                    self.start_update_download(ctx, info);
+                } else {
+                    open_url_in_browser(&info.release_url);
+                }
+            }
+            UpdatePromptAction::RemindLater => {
+                self.pending_update_prompt = None;
+            }
+            UpdatePromptAction::DontRemind => {
+                self.skipped_update_version = Some(info.version.clone());
+                save_skipped_update_version(Some(&info.version));
+                self.pending_update_prompt = None;
+                self.set_status(
+                    format!("Won't remind again for v{} (check Help > About anytime)", info.version),
+                    false,
+                );
             }
         }
     }
@@ -10128,6 +10779,1385 @@ impl LipiApp {
                 save_skip_default_pdf_prompt(true);
             }
             self.show_default_pdf_prompt = false;
+        }
+    }
+
+    fn trigger_select_view_with_ocr(&mut self, ctx: &egui::Context) {
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        if self.search_cache.ocr_completed {
+            self.set_status(
+                "Text ready — drag across text to select & press Ctrl+C to copy (read-only OCR)",
+                false,
+            );
+            return;
+        }
+        if self.ocr_modal.is_some() {
+            return;
+        }
+        match inspect_document_text(doc) {
+            TextInspectResult::HasText(pages) => {
+                self.search_cache.pages = pages;
+                self.search_cache.has_ocr_data = false;
+                self.search_cache.index_generation =
+                    self.search_cache.index_generation.wrapping_add(1);
+                self.set_status(
+                    "Select / View — drag across text to select & press Ctrl+C to copy",
+                    false,
+                );
+            }
+            TextInspectResult::ImageBased => {
+                let total_pages = doc.page_count();
+                let bytes = Arc::clone(doc.raw_bytes());
+                let pw = doc.render_password().map(str::to_string);
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let rx = spawn_ocr_index_job(
+                    ctx.clone(),
+                    bytes,
+                    pw,
+                    total_pages,
+                    Arc::clone(&cancel),
+                );
+                self.search_cache.clear();
+                self.ocr_selection = None;
+                self.ocr_modal = Some(OcrModalState {
+                    current_page: 1,
+                    total_pages: total_pages.max(1),
+                    rx,
+                    cancel,
+                    error: None,
+                    on_complete: OcrCompletionAction::EnableSelectView,
+                });
+            }
+            TextInspectResult::Empty => {}
+        }
+    }
+
+    fn trigger_edit_text_with_ocr(&mut self, ctx: &egui::Context) {
+        self.ensure_font_index();
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        if self.search_cache.ocr_completed {
+            self.set_status(
+                "OCR ready — drag across text to select & press Ctrl+C to copy",
+                false,
+            );
+            return;
+        }
+        if self.ocr_modal.is_some() {
+            return;
+        }
+        match inspect_document_text(doc) {
+            TextInspectResult::HasText(pages) => {
+                self.search_cache.pages = pages;
+                self.search_cache.has_ocr_data = false;
+                self.search_cache.index_generation =
+                    self.search_cache.index_generation.wrapping_add(1);
+                self.refresh_page_text_cache(false);
+            }
+            TextInspectResult::ImageBased => {
+                let total_pages = doc.page_count();
+                let bytes = Arc::clone(doc.raw_bytes());
+                let pw = doc.render_password().map(str::to_string);
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let rx = spawn_ocr_index_job(
+                    ctx.clone(),
+                    bytes,
+                    pw,
+                    total_pages,
+                    Arc::clone(&cancel),
+                );
+                self.search_cache.clear();
+                self.ocr_selection = None;
+                self.ocr_modal = Some(OcrModalState {
+                    current_page: 1,
+                    total_pages: total_pages.max(1),
+                    rx,
+                    cancel,
+                    error: None,
+                    on_complete: OcrCompletionAction::EnableEditText,
+                });
+            }
+            TextInspectResult::Empty => {
+                self.refresh_page_text_cache(false);
+            }
+        }
+    }
+
+    fn copy_ocr_selection(&mut self) {
+        let Some(sel) = self.ocr_selection else {
+            return;
+        };
+        let Some(page) = self.search_cache.pages.get(&sel.page_index) else {
+            return;
+        };
+        let text = text_selection_string(page, sel.anchor, sel.end);
+        if text.is_empty() {
+            return;
+        }
+        let char_count = text.chars().count();
+        match arboard::Clipboard::new().and_then(|mut cb| cb.set_text(text)) {
+            Ok(()) => {
+                self.set_status(format!("Copied {char_count} character(s) to clipboard"), false);
+            }
+            Err(err) => {
+                self.set_status(format!("Failed to copy text: {err}"), true);
+            }
+        }
+    }
+
+    fn handle_ocr_text_selection(
+        &mut self,
+        ctx: &egui::Context,
+        _painter: &egui::Painter,
+        _page_origin: egui::Pos2,
+        pt: egui::Pos2,
+        primary_pressed: bool,
+        primary_down: bool,
+    ) {
+        let cur_page = self.current_page;
+        let Some(txt_page) = self.search_cache.pages.get(&cur_page) else {
+            return;
+        };
+        if txt_page.spans.is_empty() {
+            return;
+        }
+        let hit_cursor = cursor_pos_at(txt_page, [pt.x, pt.y]);
+        if hit_cursor.is_some() {
+            ctx.set_cursor_icon(egui::CursorIcon::Text);
+        }
+
+        let double_clicked = ctx.input(|i| {
+            i.pointer
+                .button_double_clicked(egui::PointerButton::Primary)
+        });
+        if double_clicked
+            && let Some(cp) = hit_cursor
+            && let Some(span) = txt_page.spans.get(cp.span_idx)
+        {
+            // Double-click selects the entire clicked span/word cleanly.
+            let len = span.raw_text.chars().count();
+            self.ocr_selection = Some(OcrTextSelection {
+                page_index: cur_page,
+                anchor: TextCursorPos {
+                    span_idx: cp.span_idx,
+                    char_idx: 0,
+                },
+                end: TextCursorPos {
+                    span_idx: cp.span_idx,
+                    char_idx: len,
+                },
+                dragging: false,
+            });
+            return;
+        }
+
+        if primary_pressed {
+            if let Some(start) = hit_cursor {
+                self.ocr_selection = Some(OcrTextSelection {
+                    page_index: cur_page,
+                    anchor: start,
+                    end: start,
+                    dragging: true,
+                });
+            } else {
+                self.ocr_selection = None;
+            }
+        } else if primary_down
+            && let Some(sel) = self.ocr_selection.as_mut()
+            && sel.dragging
+            && sel.page_index == cur_page
+            && let Some(end) = nearest_cursor_pos(txt_page, [pt.x, pt.y])
+        {
+            sel.end = end;
+            ctx.set_cursor_icon(egui::CursorIcon::Text);
+        } else if !primary_down
+            && let Some(sel) = self.ocr_selection.as_mut()
+            && sel.dragging
+        {
+            sel.dragging = false;
+            if sel.anchor == sel.end {
+                // Single click without drag clears an empty caret selection.
+                self.ocr_selection = None;
+            } else {
+                let text = text_selection_string(txt_page, sel.anchor, sel.end);
+                let chars = text.chars().count();
+                let ro_tag = if txt_page.from_ocr {
+                    " (Read-only OCR)"
+                } else {
+                    ""
+                };
+                self.set_status(
+                    format!("Selected {chars} character(s) — press Ctrl+C or click Copy{ro_tag}"),
+                    false,
+                );
+            }
+        }
+    }
+
+    fn cancel_ocr_modal_if_open(&mut self) {
+        if let Some(ocr) = self.ocr_modal.take() {
+            ocr.cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            self.search_cache.clear();
+            self.set_status("Cancelled OCR indexing", false);
+        }
+    }
+
+    fn trigger_search(&mut self, ctx: &egui::Context) {
+        let Some(doc) = self.doc.as_ref() else {
+            self.set_status("Open a PDF first to search", false);
+            return;
+        };
+
+        // If OCR was already completed in this session for this PDF, reuse the cached OCR index
+        // (and fold in any live Lipi text annotations immediately).
+        if self.search_cache.ocr_completed {
+            self.search_bar.open = true;
+            self.search_bar.focus_requested = true;
+            self.search_bar.last_index_generation = u64::MAX;
+            return;
+        }
+
+        // If OCR is already running for this PDF, simply keep showing its progress dialog.
+        if self.ocr_modal.is_some() {
+            return;
+        }
+
+        // Inspect all pages for extractable text (including invisible OCR layers and live edits).
+        match inspect_document_text(doc) {
+            TextInspectResult::HasText(pages) => {
+                self.search_cache.pages = pages;
+                self.search_cache.has_ocr_data = false;
+                self.search_cache.index_generation =
+                    self.search_cache.index_generation.wrapping_add(1);
+                self.search_bar.open = true;
+                self.search_bar.focus_requested = true;
+                self.search_bar.last_index_generation = u64::MAX;
+            }
+            TextInspectResult::ImageBased => {
+                let total_pages = doc.page_count();
+                let bytes = Arc::clone(doc.raw_bytes());
+                let pw = doc.render_password().map(str::to_string);
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let rx = spawn_ocr_index_job(
+                    ctx.clone(),
+                    bytes,
+                    pw,
+                    total_pages,
+                    Arc::clone(&cancel),
+                );
+                self.search_cache.clear();
+                self.ocr_modal = Some(OcrModalState {
+                    current_page: 1,
+                    total_pages: total_pages.max(1),
+                    rx,
+                    cancel,
+                    error: None,
+                    on_complete: OcrCompletionAction::OpenSearch,
+                });
+            }
+            TextInspectResult::Empty => {
+                self.search_cache.clear();
+                self.search_bar.open = true;
+                self.search_bar.focus_requested = true;
+                self.search_bar.last_index_generation = u64::MAX;
+            }
+        }
+    }
+
+    fn poll_and_show_ocr_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.ocr_modal.take() else {
+            return;
+        };
+
+        let mut finished = false;
+        let mut cancelled = false;
+        while let Ok(ev) = modal.rx.try_recv() {
+            match ev {
+                OcrJobEvent::Progress {
+                    current_page,
+                    total_pages,
+                } => {
+                    modal.current_page = current_page;
+                    modal.total_pages = total_pages.max(1);
+                }
+                OcrJobEvent::PageIndexed { page_index, data } => {
+                    self.search_cache.insert_page(page_index, data);
+                }
+                OcrJobEvent::Finished { total_words } => {
+                    self.search_cache.ocr_completed = true;
+                    self.search_cache.index_generation =
+                        self.search_cache.index_generation.wrapping_add(1);
+                    self.set_status(
+                        format!(
+                            "OCR complete — indexed {total_words} words across {} pages",
+                            modal.total_pages
+                        ),
+                        false,
+                    );
+                    finished = true;
+                    break;
+                }
+                OcrJobEvent::Cancelled => {
+                    cancelled = true;
+                    break;
+                }
+                OcrJobEvent::Error(err) => {
+                    modal.error = Some(err);
+                    break;
+                }
+            }
+        }
+
+        if finished {
+            match modal.on_complete {
+                OcrCompletionAction::OpenSearch => {
+                    self.search_bar.open = true;
+                    self.search_bar.focus_requested = true;
+                    self.search_bar.last_index_generation = u64::MAX;
+                }
+                OcrCompletionAction::EnableEditText => {
+                    self.tool = ToolMode::EditText;
+                    self.set_status(
+                        "OCR complete — drag across text to select & press Ctrl+C to copy (read-only OCR)",
+                        false,
+                    );
+                }
+                OcrCompletionAction::EnableSelectView => {
+                    self.tool = ToolMode::Select;
+                    self.set_status(
+                        "OCR complete — drag across text to select & press Ctrl+C to copy (read-only OCR)",
+                        false,
+                    );
+                }
+            }
+            return;
+        }
+        if cancelled {
+            self.search_cache.clear();
+            self.set_status("Cancelled OCR indexing", false);
+            return;
+        }
+
+        let dark = self.is_dark_mode;
+        let (bg_fill, border_col, title_col, body_col) = if dark {
+            (
+                egui::Color32::from_rgb(40, 44, 52),
+                egui::Color32::from_rgb(78, 86, 100),
+                egui::Color32::from_rgb(242, 246, 252),
+                egui::Color32::from_rgb(212, 218, 228),
+            )
+        } else {
+            (
+                egui::Color32::from_rgb(250, 251, 253),
+                egui::Color32::from_rgb(200, 208, 220),
+                egui::Color32::from_rgb(24, 28, 36),
+                egui::Color32::from_rgb(56, 62, 74),
+            )
+        };
+
+        let backdrop = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::unique("lipi_ocr_modal_backdrop"),
+        ));
+        backdrop.rect_filled(
+            ctx.content_rect(),
+            egui::CornerRadius::ZERO,
+            egui::Color32::from_black_alpha(if dark { 125 } else { 70 }),
+        );
+
+        let mut cancel_clicked = false;
+        let mut close_err_clicked = false;
+        let has_err = modal.error.is_some();
+
+        egui::Area::new(egui::Id::unique("lipi_ocr_progress_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(bg_fill)
+                    .stroke(egui::Stroke::new(1.0, border_col))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 2,
+                        color: egui::Color32::from_black_alpha(if dark { 120 } else { 52 }),
+                    })
+                    .inner_margin(egui::Margin::symmetric(22, 18))
+                    .show(ui, |ui| {
+                        ui.set_width(430.0);
+                        ui.horizontal(|ui| {
+                            if !has_err {
+                                ui.spinner();
+                            }
+                            ui.label(
+                                egui::RichText::new("Reading Scanned PDF (Offline OCR)")
+                                    .size(16.0)
+                                    .strong()
+                                    .color(title_col),
+                            );
+                        });
+                        ui.add_space(10.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    "This PDF file is image-based. Please wait until all text is read by this app's OCR engine from the PDF.",
+                                )
+                                .size(13.0)
+                                .color(body_col),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(12.0);
+                        if let Some(err) = &modal.error {
+                            ui.colored_label(egui::Color32::from_rgb(215, 78, 60), err);
+                            ui.add_space(12.0);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui.button("Close").clicked() {
+                                    close_err_clicked = true;
+                                }
+                            });
+                        } else {
+                            let frac = ((modal.current_page.saturating_sub(1)) as f32
+                                / modal.total_pages.max(1) as f32)
+                                .clamp(0.0, 1.0);
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .text(format!(
+                                        "Reading page {} of {}...",
+                                        modal.current_page, modal.total_pages
+                                    ))
+                                    .animate(true),
+                            );
+                            ui.add_space(14.0);
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new("Cancel")
+                                            .min_size(egui::vec2(88.0, 28.0)),
+                                    )
+                                    .clicked()
+                                {
+                                    cancel_clicked = true;
+                                }
+                            });
+                        }
+                    });
+            });
+
+        if cancel_clicked {
+            modal
+                .cancel
+                .store(true, std::sync::atomic::Ordering::Relaxed);
+            self.search_cache.clear();
+            self.set_status("Cancelled OCR indexing", false);
+        } else if close_err_clicked {
+            self.search_cache.clear();
+        } else {
+            self.ocr_modal = Some(modal);
+        }
+    }
+
+    fn show_search_overlay(&mut self, ctx: &egui::Context) {
+        if !self.search_bar.open || self.doc.is_none() {
+            return;
+        }
+        let page_count = self.doc.as_ref().map_or(0, PdfDoc::page_count);
+        let dark = self.is_dark_mode;
+        let (bg_fill, border_col, text_col, muted_col, no_match_col) = if dark {
+            (
+                egui::Color32::from_rgb(40, 44, 52),
+                egui::Color32::from_rgb(82, 90, 106),
+                egui::Color32::from_rgb(240, 244, 250),
+                egui::Color32::from_rgb(168, 176, 190),
+                egui::Color32::from_rgb(242, 118, 102),
+            )
+        } else {
+            (
+                egui::Color32::from_rgb(252, 253, 255),
+                egui::Color32::from_rgb(196, 204, 216),
+                egui::Color32::from_rgb(24, 28, 36),
+                egui::Color32::from_rgb(102, 110, 124),
+                egui::Color32::from_rgb(196, 46, 36),
+            )
+        };
+
+        let mut close = false;
+        let mut step_dir: isize = 0;
+
+        egui::Area::new(egui::Id::unique("lipi_search_overlay"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-18.0, 82.0))
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(bg_fill)
+                    .stroke(egui::Stroke::new(1.0, border_col))
+                    .corner_radius(egui::CornerRadius::same(8))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 4],
+                        blur: 14,
+                        spread: 1,
+                        color: egui::Color32::from_black_alpha(if dark { 110 } else { 42 }),
+                    })
+                    .inner_margin(egui::Margin::symmetric(10, 7))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let (irec, _) =
+                                ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::hover());
+                            crate::icons::paint_icon(
+                                ui.painter(),
+                                irec,
+                                IconKind::Search,
+                                muted_col,
+                                dark,
+                            );
+                            let input_resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.search_bar.query)
+                                    .id(egui::Id::unique("lipi_search_input"))
+                                    .hint_text("Find in PDF...")
+                                    .desired_width(180.0),
+                            );
+                            if self.search_bar.focus_requested {
+                                input_resp.request_focus();
+                                self.search_bar.focus_requested = false;
+                            }
+                            if input_resp.has_focus() {
+                                let (enter, shift) = ctx.input(|i| {
+                                    (i.key_pressed(egui::Key::Enter), i.modifiers.shift)
+                                });
+                                if enter {
+                                    step_dir = if shift { -1 } else { 1 };
+                                }
+                            }
+
+                            if self.search_cache.has_ocr_data {
+                                ui.label(
+                                    egui::RichText::new("OCR")
+                                        .size(10.0)
+                                        .strong()
+                                        .color(egui::Color32::from_rgb(34, 138, 72)),
+                                )
+                                .on_hover_text("Results indexed via offline Windows OCR");
+                            }
+
+                            let query_non_empty = !self.search_bar.query.trim().is_empty();
+                            let total = self.search_bar.matches.len();
+                            let counter_text = if !query_non_empty {
+                                String::new()
+                            } else if total == 0 {
+                                "0 of 0".to_string()
+                            } else {
+                                let idx = self.search_bar.current_match.unwrap_or(0) + 1;
+                                format!("{idx} of {total}")
+                            };
+                            if !counter_text.is_empty() {
+                                ui.label(
+                                    egui::RichText::new(counter_text)
+                                        .size(12.0)
+                                        .color(if total == 0 { no_match_col } else { text_col }),
+                                );
+                            }
+
+                            ui.separator();
+                            if ui
+                                .add_enabled(total > 0, egui::Button::new("‹ Prev").small())
+                                .on_hover_text("Previous match (Shift+Enter)")
+                                .clicked()
+                            {
+                                step_dir = -1;
+                            }
+                            if ui
+                                .add_enabled(total > 0, egui::Button::new("Next ›").small())
+                                .on_hover_text("Next match (Enter)")
+                                .clicked()
+                            {
+                                step_dir = 1;
+                            }
+                            if ui
+                                .add(egui::Button::new("✕").small())
+                                .on_hover_text("Close search (Esc)")
+                                .clicked()
+                            {
+                                close = true;
+                            }
+                        });
+                    });
+            });
+
+        if close {
+            self.search_bar.reset();
+            self.pending_scroll_to_match = false;
+            return;
+        }
+
+        // Re-run case-insensitive search whenever the query or underlying index changes.
+        let need_research = self.search_bar.query != self.search_bar.last_query
+            || self.search_bar.last_index_generation != self.search_cache.index_generation;
+        if need_research {
+            self.search_bar.last_query = self.search_bar.query.clone();
+            self.search_bar.last_index_generation = self.search_cache.index_generation;
+
+            let q_trimmed = self.search_bar.query.trim().to_string();
+            if q_trimmed.is_empty() {
+                self.search_bar.matches.clear();
+                self.search_bar.current_match = None;
+                self.pending_scroll_to_match = false;
+            } else {
+                // Fold in live Lipi-added/edited text on OCR-indexed docs so user notes remain searchable.
+                let mut matches = Vec::new();
+                if self.search_cache.ocr_completed {
+                    let q_lower = q_trimmed.to_lowercase();
+                    for page_idx in 0..page_count {
+                        let base = self.search_cache.pages.get(&page_idx);
+                        let anns = self
+                            .doc
+                            .as_ref()
+                            .map(|d| d.annotations_for_page(page_idx))
+                            .unwrap_or_default();
+                        if let Some(b) = base {
+                            let merged = if anns.is_empty() {
+                                b.clone()
+                            } else {
+                                merge_live_annotations_into_search_data(b, &anns)
+                            };
+                            crate::ocr_search::find_matches_in_page(
+                                page_idx,
+                                &merged,
+                                &q_lower,
+                                &mut matches,
+                            );
+                        }
+                    }
+                } else {
+                    matches = self.search_cache.search(&q_trimmed, page_count);
+                }
+
+                self.search_bar.matches = matches;
+                if self.search_bar.matches.is_empty() {
+                    self.search_bar.current_match = None;
+                    self.pending_scroll_to_match = false;
+                } else {
+                    // Prefer the first match on the current page; otherwise jump to match #1.
+                    let preferred = self
+                        .search_bar
+                        .matches
+                        .iter()
+                        .position(|m| m.page_index == self.current_page)
+                        .unwrap_or(0);
+                    self.search_bar.current_match = Some(preferred);
+                    let target_page = self.search_bar.matches[preferred].page_index;
+                    if target_page != self.current_page {
+                        self.go_to_page(target_page);
+                    }
+                    self.pending_scroll_to_match = true;
+                }
+            }
+        } else if step_dir != 0 && !self.search_bar.matches.is_empty() {
+            let total = self.search_bar.matches.len() as isize;
+            let cur = self.search_bar.current_match.unwrap_or(0) as isize;
+            let next = (cur + step_dir).rem_euclid(total) as usize;
+            self.search_bar.current_match = Some(next);
+            let target_page = self.search_bar.matches[next].page_index;
+            if target_page != self.current_page {
+                self.go_to_page(target_page);
+            }
+            self.pending_scroll_to_match = true;
+        }
+    }
+
+    fn open_compress_modal(&mut self) {
+        if self.doc.is_none() {
+            return;
+        }
+        if self.active_text_edit.is_some() {
+            self.commit_active_text_edit();
+        }
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let bytes = match doc.build_baked_pdf_bytes(self.bake_verified_sigs_on_save) {
+            Ok(b) => Arc::new(b),
+            Err(err) => {
+                self.set_status(format!("Failed to prepare PDF for compression: {err}"), true);
+                return;
+            }
+        };
+        let page_count = doc.page_count();
+        self.compress_modal = Some(CompressModalState::new(
+            doc.file_name(),
+            doc.path().cloned(),
+            bytes,
+            None,
+            page_count,
+            self.current_page,
+        ));
+    }
+
+    fn show_compress_modal(&mut self, ctx: &egui::Context) {
+        let Some(mut modal) = self.compress_modal.take() else {
+            return;
+        };
+
+        // 1. Poll live preview result.
+        if let Some(rx) = &modal.preview_rx
+            && let Ok(res) = rx.try_recv()
+        {
+            if res.generation == modal.preview_generation {
+                modal.preview_rx = None;
+                if let Some(err) = res.error {
+                    modal.preview_error = Some(err);
+                } else {
+                    modal.preview_error = None;
+                    modal.estimated_bytes = Some(res.estimated_total_bytes);
+                    modal.before_tex = Some(ctx.load_texture(
+                        "lipi_compress_before",
+                        res.before_image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                    modal.after_tex = Some(ctx.load_texture(
+                        "lipi_compress_after",
+                        res.after_image,
+                        egui::TextureOptions::LINEAR,
+                    ));
+                }
+            } else {
+                // Ignore stale preview result from older slider position.
+                modal.preview_rx = None;
+            }
+        }
+
+        // 2. Poll active full-PDF compression job events.
+        let mut finished_open_path: Option<PathBuf> = None;
+        let mut finished_summary: Option<String> = None;
+        if let Some(rx) = &modal.job_rx {
+            while let Ok(ev) = rx.try_recv() {
+                match ev {
+                    CompressJobEvent::Progress { done, total } => {
+                        modal.job_progress = (done, total);
+                    }
+                    CompressJobEvent::Finished {
+                        output_path,
+                        original_bytes,
+                        compressed_bytes,
+                    } => {
+                        let out_name = output_path
+                            .file_name()
+                            .map(|n| n.to_string_lossy().into_owned())
+                            .unwrap_or_else(|| output_path.display().to_string());
+                        let pct = if original_bytes > 0 {
+                            (1.0 - compressed_bytes as f64 / original_bytes as f64) * 100.0
+                        } else {
+                            0.0
+                        };
+                        let delta_txt = if pct >= 0.0 {
+                            format!("-{pct:.1}%")
+                        } else {
+                            format!("+{:.1}%", -pct)
+                        };
+                        finished_summary = Some(format!(
+                            "Compressed '{out_name}': {} → {} ({delta_txt})",
+                            format_file_size(original_bytes),
+                            format_file_size(compressed_bytes),
+                        ));
+                        modal.last_output_path = Some(output_path.clone());
+                        modal.last_result_bytes = Some((original_bytes, compressed_bytes));
+                        modal.job_rx = None;
+                        modal.job_cancel = None;
+                        if modal.open_after_save {
+                            finished_open_path = Some(output_path);
+                        }
+                        break;
+                    }
+                    CompressJobEvent::Cancelled => {
+                        modal.job_rx = None;
+                        modal.job_cancel = None;
+                        break;
+                    }
+                    CompressJobEvent::Error(err) => {
+                        modal.job_error = Some(err);
+                        modal.job_rx = None;
+                        modal.job_cancel = None;
+                        break;
+                    }
+                }
+            }
+        }
+
+        // Kick off live preview automatically whenever page or settings change.
+        if !modal.is_working()
+            && modal.preview_rx.is_none()
+            && modal.last_preview_settings != Some((modal.preview_page, modal.settings))
+        {
+            modal.preview_generation = modal.preview_generation.wrapping_add(1);
+            modal.last_preview_settings = Some((modal.preview_page, modal.settings));
+            modal.preview_rx = Some(spawn_compress_preview(
+                ctx.clone(),
+                modal.preview_generation,
+                Arc::clone(&modal.source_bytes),
+                modal.password.clone(),
+                modal.preview_page,
+                modal.page_count,
+                modal.settings,
+            ));
+        }
+
+        let dark = self.is_dark_mode;
+        let (bg_fill, border_col, card_bg, card_border, bar_bg, text_col, muted_col) = if dark {
+            (
+                egui::Color32::from_rgb(38, 42, 50),
+                egui::Color32::from_rgb(76, 82, 94),
+                egui::Color32::from_rgb(48, 56, 68),
+                egui::Color32::from_rgb(122, 134, 152),
+                egui::Color32::from_rgb(44, 50, 62),
+                egui::Color32::from_rgb(240, 242, 246),
+                egui::Color32::from_rgb(174, 182, 196),
+            )
+        } else {
+            (
+                egui::Color32::from_rgb(248, 250, 252),
+                egui::Color32::from_rgb(205, 212, 222),
+                egui::Color32::from_rgb(236, 241, 248),
+                egui::Color32::from_rgb(156, 168, 186),
+                egui::Color32::from_rgb(238, 242, 248),
+                egui::Color32::from_rgb(28, 32, 40),
+                egui::Color32::from_rgb(94, 102, 116),
+            )
+        };
+        let orange = egui::Color32::from_rgb(228, 136, 18);
+        let orange_hover = egui::Color32::from_rgb(244, 152, 34);
+
+        let backdrop = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::unique("lipi_compress_modal_backdrop"),
+        ));
+        backdrop.rect_filled(
+            ctx.content_rect(),
+            egui::CornerRadius::ZERO,
+            egui::Color32::from_black_alpha(if dark { 135 } else { 78 }),
+        );
+
+        let mut close_modal = false;
+        let mut start_compress_custom = false;
+        let mut start_compress_default = false;
+        let mut open_result_path: Option<PathBuf> = None;
+        let is_working = modal.is_working();
+        if !is_working && ctx.input(|i| i.key_pressed(egui::Key::Escape)) {
+            close_modal = true;
+        }
+
+        egui::Area::new(egui::Id::unique("lipi_compress_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(bg_fill)
+                    .stroke(egui::Stroke::new(1.0, border_col))
+                    .corner_radius(egui::CornerRadius::same(12))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 10],
+                        blur: 28,
+                        spread: 2,
+                        color: egui::Color32::from_black_alpha(if dark { 130 } else { 55 }),
+                    })
+                    .inner_margin(egui::Margin::symmetric(22, 18))
+                    .show(ui, |ui| {
+                        ui.set_width(660.0);
+
+                        // Header row (PDF24-style centered title + close X)
+                        ui.horizontal(|ui| {
+                            let (irec, _) =
+                                ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                            crate::icons::paint_icon(
+                                ui.painter(),
+                                irec,
+                                IconKind::Compress,
+                                orange,
+                                dark,
+                            );
+                            ui.label(
+                                egui::RichText::new("Compress PDF")
+                                    .size(20.0)
+                                    .strong()
+                                    .color(text_col),
+                            );
+                            ui.label(
+                                egui::RichText::new("· 100% offline, local processing")
+                                    .size(12.0)
+                                    .color(muted_col),
+                            );
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                if ui
+                                    .add_enabled(!is_working, egui::Button::new("✕"))
+                                    .on_hover_text("Close")
+                                    .clicked()
+                                {
+                                    close_modal = true;
+                                }
+                            });
+                        });
+                        ui.label(
+                            egui::RichText::new(
+                                "Shrink PDF files by adjusting resolution, JPEG quality, desaturation, shadow removal, and background noise cleanup.",
+                            )
+                            .size(12.0)
+                            .color(muted_col),
+                        );
+
+                        ui.add_space(10.0);
+
+                        // Dashed preview box matching PDF24's clean centered card!
+                        let card_resp = egui::Frame::new()
+                            .fill(card_bg)
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(16, 12))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.vertical_centered(|ui| {
+                                    // Top toggle row: Before / After + page switcher
+                                    ui.horizontal(|ui| {
+                                        ui.spacing_mut().item_spacing.x = 6.0;
+                                        if ui
+                                            .selectable_label(!modal.show_before, "After (Preview)")
+                                            .clicked()
+                                        {
+                                            modal.show_before = false;
+                                        }
+                                        if ui
+                                            .selectable_label(modal.show_before, "Before (Original)")
+                                            .clicked()
+                                        {
+                                            modal.show_before = true;
+                                        }
+                                        if modal.preview_rx.is_some() {
+                                            ui.spinner();
+                                            ui.label(
+                                                egui::RichText::new("Updating preview...")
+                                                    .size(11.0)
+                                                    .color(muted_col),
+                                            );
+                                        }
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                if modal.page_count > 1 {
+                                                    if ui
+                                                        .add_enabled(
+                                                            !is_working
+                                                                && modal.preview_page + 1
+                                                                    < modal.page_count,
+                                                            egui::Button::new("Next ›").small(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        modal.preview_page += 1;
+                                                    }
+                                                    ui.label(
+                                                        egui::RichText::new(format!(
+                                                            "Page {} / {}",
+                                                            modal.preview_page + 1,
+                                                            modal.page_count
+                                                        ))
+                                                        .size(11.5)
+                                                        .color(text_col),
+                                                    );
+                                                    if ui
+                                                        .add_enabled(
+                                                            !is_working && modal.preview_page > 0,
+                                                            egui::Button::new("‹ Prev").small(),
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        modal.preview_page -= 1;
+                                                    }
+                                                }
+                                            },
+                                        );
+                                    });
+
+                                    ui.add_space(8.0);
+                                    let thumb = if modal.show_before {
+                                        modal.before_tex.as_ref()
+                                    } else {
+                                        modal.after_tex.as_ref()
+                                    };
+                                    if let Some(tex) = thumb {
+                                        let sz = tex.resolution_vec2();
+                                        let max_h = 190.0_f32;
+                                        let max_w = 280.0_f32;
+                                        let scale = (max_h / sz.y.max(1.0))
+                                            .min(max_w / sz.x.max(1.0))
+                                            .min(1.0);
+                                        let draw_sz = sz * scale;
+                                        let img_resp = ui.add(
+                                            egui::Image::new(tex)
+                                                .fit_to_exact_size(draw_sz)
+                                                .sense(egui::Sense::click()),
+                                        );
+                                        ui.painter().rect_stroke(
+                                            img_resp.rect,
+                                            egui::CornerRadius::same(2),
+                                            egui::Stroke::new(1.0, border_col),
+                                            egui::StrokeKind::Outside,
+                                        );
+                                        if img_resp
+                                            .on_hover_text("Click to toggle Before / After")
+                                            .clicked()
+                                        {
+                                            modal.show_before = !modal.show_before;
+                                        }
+                                    } else {
+                                        let (r, _) = ui.allocate_exact_size(
+                                            egui::vec2(140.0, 180.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        ui.painter().rect_filled(
+                                            r,
+                                            egui::CornerRadius::same(3),
+                                            egui::Color32::WHITE,
+                                        );
+                                        ui.painter().rect_stroke(
+                                            r,
+                                            egui::CornerRadius::same(3),
+                                            egui::Stroke::new(1.0, border_col),
+                                            egui::StrokeKind::Inside,
+                                        );
+                                        ui.painter().text(
+                                            r.center(),
+                                            egui::Align2::CENTER_CENTER,
+                                            "Rendering...",
+                                            egui::FontId::proportional(11.5),
+                                            egui::Color32::GRAY,
+                                        );
+                                    }
+
+                                    ui.add_space(6.0);
+                                    ui.label(
+                                        egui::RichText::new(&modal.file_name)
+                                            .size(12.0)
+                                            .strong()
+                                            .color(text_col),
+                                    );
+
+                                    // Size comparison badge: Original → Estimated / Actual
+                                    let orig = modal.original_bytes_len();
+                                    let shown_new = modal
+                                        .last_result_bytes
+                                        .map(|(_, c)| (c, false))
+                                        .or_else(|| modal.estimated_bytes.map(|e| (e, true)));
+                                    if let Some((new_b, is_est)) = shown_new {
+                                        let pct = if orig > 0 {
+                                            (1.0 - new_b as f64 / orig as f64) * 100.0
+                                        } else {
+                                            0.0
+                                        };
+                                        let badge_col = if pct >= 5.0 {
+                                            if dark {
+                                                egui::Color32::from_rgb(112, 222, 140)
+                                            } else {
+                                                egui::Color32::from_rgb(20, 128, 52)
+                                            }
+                                        } else if pct < 0.0 {
+                                            egui::Color32::from_rgb(220, 110, 60)
+                                        } else {
+                                            muted_col
+                                        };
+                                        let prefix = if is_est { "~" } else { "" };
+                                        let sign = if pct >= 0.0 {
+                                            format!("-{pct:.0}%")
+                                        } else {
+                                            format!("+{:.0}%", -pct)
+                                        };
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "{}  →  {prefix}{}  ({sign})",
+                                                format_file_size(orig),
+                                                format_file_size(new_b),
+                                            ))
+                                            .size(12.0)
+                                            .strong()
+                                            .color(badge_col),
+                                        );
+                                    } else {
+                                        ui.label(
+                                            egui::RichText::new(format!(
+                                                "Original: {}",
+                                                format_file_size(orig)
+                                            ))
+                                            .size(11.5)
+                                            .color(muted_col),
+                                        );
+                                    }
+                                    if let Some(err) = &modal.preview_error {
+                                        ui.colored_label(
+                                            egui::Color32::from_rgb(215, 78, 60),
+                                            err,
+                                        );
+                                    }
+                                });
+                            });
+                        // Crisp dashed border around the preview card matching PDF24!
+                        let cr = card_resp.response.rect;
+                        let dash_stroke = egui::Stroke::new(1.2, card_border);
+                        let p = ui.painter();
+                        for seg in [
+                            (cr.left_top(), cr.right_top()),
+                            (cr.right_top(), cr.right_bottom()),
+                            (cr.right_bottom(), cr.left_bottom()),
+                            (cr.left_bottom(), cr.left_top()),
+                        ] {
+                            let len = seg.0.distance(seg.1);
+                            let dir = (seg.1 - seg.0) / len.max(1.0);
+                            let mut d = 0.0_f32;
+                            while d < len {
+                                let d1 = (d + 7.0).min(len);
+                                p.line_segment([seg.0 + dir * d, seg.0 + dir * d1], dash_stroke);
+                                d += 12.0;
+                            }
+                        }
+
+                        ui.add_space(10.0);
+
+                        // Controls bar (PDF24 DPI + Quality + Desaturate + Shadow/Noise removal)
+                        egui::Frame::new()
+                            .fill(bar_bg)
+                            .stroke(egui::Stroke::new(1.0, border_col))
+                            .corner_radius(egui::CornerRadius::same(8))
+                            .inner_margin(egui::Margin::symmetric(14, 10))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.add_enabled_ui(!is_working, |ui| {
+                                    // Presets row
+                                    ui.horizontal(|ui| {
+                                        ui.label(
+                                            egui::RichText::new("Preset:")
+                                                .size(11.5)
+                                                .color(muted_col),
+                                        );
+                                        for (label, preset) in [
+                                            ("Smallest", CompressSettings::smallest()),
+                                            ("Balanced", CompressSettings::balanced()),
+                                            ("High Quality", CompressSettings::high_quality()),
+                                            ("Clean Scan", CompressSettings::clean_scan()),
+                                        ] {
+                                            let active = modal.settings == preset;
+                                            if ui.selectable_label(active, label).clicked() {
+                                                modal.settings = preset;
+                                            }
+                                        }
+                                    });
+
+                                    ui.add_space(6.0);
+
+                                    // Core PDF24 row: DPI · Image quality · Desaturate · Crisp scan
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.label("DPI");
+                                        ui.add(
+                                            egui::DragValue::new(&mut modal.settings.dpi)
+                                                .range(50..=300)
+                                                .speed(2),
+                                        );
+                                        ui.add_space(8.0);
+                                        ui.label("Image quality");
+                                        ui.add(
+                                            egui::DragValue::new(&mut modal.settings.image_quality)
+                                                .range(10..=100)
+                                                .suffix("%"),
+                                        );
+                                        ui.add_space(10.0);
+                                        ui.checkbox(&mut modal.settings.desaturate, "Desaturate (Grayscale)")
+                                            .on_hover_text(
+                                                "Converts pages to single-channel grayscale JPEG for dramatically smaller files",
+                                            );
+                                        ui.checkbox(&mut modal.settings.bw_contrast, "Crisp scan")
+                                            .on_hover_text(
+                                                "Smoothly darkens text and whitens paper background for scanned documents",
+                                            );
+                                    });
+
+                                    ui.add_space(6.0);
+
+                                    // Cleanup sliders: Remove shadows & Remove noise/background
+                                    egui::Grid::new("lipi_compress_cleanup_grid")
+                                        .num_columns(2)
+                                        .spacing(egui::vec2(12.0, 6.0))
+                                        .show(ui, |ui| {
+                                            ui.label("Remove shadows")
+                                                .on_hover_text(
+                                                    "Evens out dark phone-camera shadows and gray paper edges into clean white",
+                                                );
+                                            let mut sh_pct = (modal.settings.remove_shadows * 100.0).round() as u8;
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(&mut sh_pct, 0..=100)
+                                                        .suffix("%"),
+                                                )
+                                                .changed()
+                                            {
+                                                modal.settings.remove_shadows = sh_pct as f32 / 100.0;
+                                            }
+                                            ui.end_row();
+
+                                            ui.label("Remove noise / whiten bg")
+                                                .on_hover_text(
+                                                    "Edge-preserving despeckle + whitens near-white paper grain to cut file size sharply",
+                                                );
+                                            let mut ns_pct = (modal.settings.remove_noise * 100.0).round() as u8;
+                                            if ui
+                                                .add(
+                                                    egui::Slider::new(&mut ns_pct, 0..=100)
+                                                        .suffix("%"),
+                                                )
+                                                .changed()
+                                            {
+                                                modal.settings.remove_noise = ns_pct as f32 / 100.0;
+                                            }
+                                            ui.end_row();
+                                        });
+                                });
+                            });
+
+                        if let Some(err) = &modal.job_error {
+                            ui.add_space(6.0);
+                            ui.colored_label(egui::Color32::from_rgb(215, 78, 60), err);
+                        }
+
+                        if is_working {
+                            ui.add_space(10.0);
+                            let (done, total) = modal.job_progress;
+                            let frac = if total > 0 {
+                                (done as f32 / total as f32).clamp(0.0, 1.0)
+                            } else {
+                                0.0
+                            };
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .text(format!("Compressing page {done} / {total}..."))
+                                    .animate(true),
+                            );
+                        }
+
+                        ui.add_space(12.0);
+
+                        // Action footer: centered big orange "Compress" pill button (PDF24 style!)
+                        ui.vertical_centered(|ui| {
+                            ui.horizontal(|ui| {
+                                ui.add_space(ui.available_width().max(0.0) * 0.5 - 110.0);
+                                if is_working {
+                                    if ui
+                                        .add(egui::Button::new("Cancel Compression").min_size(egui::vec2(200.0, 38.0)))
+                                        .clicked()
+                                        && let Some(cancel) = &modal.job_cancel
+                                    {
+                                        cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+                                    }
+                                } else {
+                                    let btn_sz = egui::vec2(210.0, 40.0);
+                                    let (rect, resp) =
+                                        ui.allocate_exact_size(btn_sz, egui::Sense::click());
+                                    let fill = if resp.hovered() {
+                                        orange_hover
+                                    } else {
+                                        orange
+                                    };
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        egui::CornerRadius::same(20),
+                                        fill,
+                                    );
+                                    ui.painter().text(
+                                        rect.center(),
+                                        egui::Align2::CENTER_CENTER,
+                                        "Compress",
+                                        egui::FontId::proportional(16.5),
+                                        egui::Color32::WHITE,
+                                    );
+                                    if resp
+                                        .on_hover_text("Save a compressed copy (*-compressed.pdf)")
+                                        .clicked()
+                                    {
+                                        start_compress_default = true;
+                                    }
+                                }
+                            });
+
+                            ui.add_space(6.0);
+                            ui.horizontal(|ui| {
+                                ui.checkbox(&mut modal.open_after_save, "Open compressed copy when done");
+                                ui.separator();
+                                if ui
+                                    .add_enabled(!is_working, egui::Button::new("Save As...").small())
+                                    .clicked()
+                                {
+                                    start_compress_custom = true;
+                                }
+                                if let Some(out) = &modal.last_output_path
+                                    && !is_working
+                                    && ui.small_button("Open Last Compressed Copy").clicked()
+                                {
+                                    open_result_path = Some(out.clone());
+                                }
+                            });
+                        });
+                    });
+            });
+
+        // Dispatch compression start (default `-compressed.pdf` or custom Save As dialog).
+        if start_compress_default || start_compress_custom {
+            let default_path = modal
+                .source_path
+                .as_deref()
+                .map(compressed_copy_path)
+                .unwrap_or_else(|| compressed_copy_path(Path::new(&modal.file_name)));
+            let target_path = if start_compress_custom || modal.source_path.is_none() {
+                let default_name = default_path
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| "document-compressed.pdf".to_string());
+                let mut dlg = rfd::FileDialog::new()
+                    .set_title("Save Compressed PDF Copy")
+                    .add_filter("PDF", &["pdf"])
+                    .set_file_name(&default_name);
+                if let Some(parent) = default_path.parent()
+                    && !parent.as_os_str().is_empty()
+                {
+                    dlg = dlg.set_directory(parent);
+                }
+                dlg.save_file()
+            } else {
+                Some(default_path)
+            };
+
+            if let Some(out_path) = target_path {
+                modal.job_error = None;
+                modal.job_progress = (0, modal.page_count);
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                modal.job_cancel = Some(Arc::clone(&cancel));
+                modal.job_rx = Some(spawn_compress_job(
+                    ctx.clone(),
+                    Arc::clone(&modal.source_bytes),
+                    modal.password.clone(),
+                    modal.settings,
+                    out_path,
+                    cancel,
+                ));
+            }
+        }
+
+        if let Some(msg) = finished_summary {
+            self.set_status(msg, false);
+        }
+
+        if let Some(path) = finished_open_path.or(open_result_path) {
+            self.compress_modal = None;
+            self.load_from_path(&path);
+        } else if close_modal {
+            self.compress_modal = None;
+        } else {
+            self.compress_modal = Some(modal);
         }
     }
 
@@ -12522,6 +14552,46 @@ fn write_pref_bool(key: &str, value: bool) {
     let _ = std::fs::write(path, format!("{}\n", lines.join("\n")));
 }
 
+fn read_pref_string(key: &str) -> Option<String> {
+    let text = std::fs::read_to_string(preferences_path()).ok()?;
+    let needle = format!("{key}=");
+    text.lines().find_map(|line| {
+        let trimmed = line.trim();
+        trimmed
+            .strip_prefix(&needle)
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn write_pref_string(key: &str, value: Option<&str>) {
+    let path = preferences_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    let existing = std::fs::read_to_string(&path).unwrap_or_default();
+    let needle = format!("{key}=");
+    let mut lines: Vec<String> = existing
+        .lines()
+        .map(str::trim)
+        .filter(|l| !l.is_empty() && !l.starts_with(&needle))
+        .map(str::to_string)
+        .collect();
+    if let Some(v) = value.filter(|s| !s.trim().is_empty()) {
+        lines.push(format!("{key}={}", v.trim()));
+    }
+    let _ = std::fs::write(path, format!("{}\n", lines.join("\n")));
+}
+
+fn load_skipped_update_version() -> Option<String> {
+    read_pref_string("skipped_update_version")
+}
+
+fn save_skipped_update_version(version: Option<&str>) {
+    write_pref_string("skipped_update_version", version);
+}
+
 fn load_check_updates_at_startup() -> bool {
     read_pref_bool("check_updates_at_startup")
 }
@@ -13464,72 +15534,90 @@ fn render_shape_gallery_button(
         .id(popup_id)
         .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
         .show(|ui| {
-            ui.set_min_width(256.0);
-            egui::ScrollArea::vertical()
-                .max_height(156.0)
-                .show(ui, |ui| {
-                    egui::Grid::new((id_salt, "shape_grid"))
-                        .spacing([3.0, 3.0])
-                        .show(ui, |ui| {
-                            for (idx, kind) in ShapeKind::ALL.iter().copied().enumerate() {
-                                let is_sel = kind == current;
-                                let (cell_rect, cell_resp) = ui.allocate_exact_size(
-                                    egui::vec2(32.0, 32.0),
-                                    egui::Sense::click(),
-                                );
-                                let bg = if is_sel {
-                                    egui::Color32::from_rgba_unmultiplied(44, 130, 230, 55)
-                                } else if cell_resp.hovered() {
-                                    if is_dark {
-                                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24)
-                                    } else {
-                                        egui::Color32::from_rgba_unmultiplied(0, 0, 0, 18)
-                                    }
-                                } else {
-                                    egui::Color32::TRANSPARENT
-                                };
-                                let border = if is_sel {
-                                    egui::Stroke::new(1.5, egui::Color32::from_rgb(44, 130, 230))
-                                } else if cell_resp.hovered() {
-                                    egui::Stroke::new(
-                                        1.0,
-                                        if is_dark {
-                                            egui::Color32::from_gray(110)
-                                        } else {
-                                            egui::Color32::from_gray(170)
-                                        },
-                                    )
-                                } else {
-                                    egui::Stroke::NONE
-                                };
-                                ui.painter().rect_filled(cell_rect, egui::CornerRadius::same(4), bg);
-                                if border != egui::Stroke::NONE {
-                                    ui.painter().rect_stroke(
-                                        cell_rect,
-                                        egui::CornerRadius::same(4),
-                                        border,
-                                        egui::StrokeKind::Inside,
-                                    );
-                                }
-                                paint_shape_icon(ui.painter(), cell_rect, kind, icon_color);
-                                if cell_resp.on_hover_text(kind.label()).clicked() {
-                                    picked = Some(kind);
-                                }
-                                if (idx + 1) % 7 == 0 {
-                                    ui.end_row();
-                                }
-                            }
-                        });
-                });
-            ui.separator();
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.weak("Shapes");
-            });
+            picked = render_shape_gallery_grid(ui, id_salt, current, is_dark);
         });
 
     if picked.is_some() {
         egui::Popup::close_id(ui.ctx(), popup_id);
     }
+    picked
+}
+
+/// Reusable 7-column visual shape gallery grid (used by both the Insert dropdown and the shape bar).
+fn render_shape_gallery_grid(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    current: ShapeKind,
+    is_dark: bool,
+) -> Option<ShapeKind> {
+    let icon_color = if is_dark {
+        egui::Color32::from_rgb(232, 236, 242)
+    } else {
+        egui::Color32::from_rgb(30, 34, 42)
+    };
+    let mut picked: Option<ShapeKind> = None;
+    ui.set_min_width(256.0);
+    egui::ScrollArea::vertical()
+        .max_height(156.0)
+        .show(ui, |ui| {
+            egui::Grid::new((id_salt, "shape_grid"))
+                .spacing([3.0, 3.0])
+                .show(ui, |ui| {
+                    for (idx, kind) in ShapeKind::ALL.iter().copied().enumerate() {
+                        let is_sel = kind == current;
+                        let (cell_rect, cell_resp) = ui.allocate_exact_size(
+                            egui::vec2(32.0, 32.0),
+                            egui::Sense::click(),
+                        );
+                        let bg = if is_sel {
+                            egui::Color32::from_rgba_unmultiplied(44, 130, 230, 55)
+                        } else if cell_resp.hovered() {
+                            if is_dark {
+                                egui::Color32::from_rgba_unmultiplied(255, 255, 255, 24)
+                            } else {
+                                egui::Color32::from_rgba_unmultiplied(0, 0, 0, 18)
+                            }
+                        } else {
+                            egui::Color32::TRANSPARENT
+                        };
+                        let border = if is_sel {
+                            egui::Stroke::new(1.5, egui::Color32::from_rgb(44, 130, 230))
+                        } else if cell_resp.hovered() {
+                            egui::Stroke::new(
+                                1.0,
+                                if is_dark {
+                                    egui::Color32::from_gray(110)
+                                } else {
+                                    egui::Color32::from_gray(170)
+                                },
+                            )
+                        } else {
+                            egui::Stroke::NONE
+                        };
+                        ui.painter()
+                            .rect_filled(cell_rect, egui::CornerRadius::same(4), bg);
+                        if border != egui::Stroke::NONE {
+                            ui.painter().rect_stroke(
+                                cell_rect,
+                                egui::CornerRadius::same(4),
+                                border,
+                                egui::StrokeKind::Inside,
+                            );
+                        }
+                        paint_shape_icon(ui.painter(), cell_rect, kind, icon_color);
+                        if cell_resp.on_hover_text(kind.label()).clicked() {
+                            picked = Some(kind);
+                        }
+                        if (idx + 1) % 7 == 0 {
+                            ui.end_row();
+                        }
+                    }
+                });
+        });
+    ui.separator();
+    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+        ui.weak("Shapes");
+    });
     picked
 }
 

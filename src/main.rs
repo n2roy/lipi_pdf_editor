@@ -1,10 +1,12 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod compress;
 mod font_manager;
 mod icons;
 mod image_adjust;
 mod image_adjust_ui;
+mod ocr_search;
 mod pdf_doc;
 mod pdf_text_edit;
 mod print_dialog;
