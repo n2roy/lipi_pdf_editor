@@ -33,6 +33,7 @@ pub enum IconKind {
     Eyedropper,
     Print,
     Help,
+    Unlock,
 }
 
 /// Draw a selectable toolbar button with a crisp left-aligned vector icon.
@@ -520,6 +521,23 @@ pub fn paint_icon(
                 egui::FontId::proportional((9.5 * u).max(8.5)),
                 color,
             );
+        }
+        IconKind::Unlock => {
+            // Crisp open-padlock icon for permanently unlocking a password-protected PDF.
+            let body = egui::Rect::from_min_max(pt(2.6, 6.2), pt(11.4, 12.2));
+            p.rect_stroke(body, egui::CornerRadius::same(1), stroke, egui::StrokeKind::Inside);
+            p.circle_filled(pt(7.0, 9.0), 1.0 * u, color);
+            p.line_segment([pt(7.0, 9.4), pt(7.0, 10.9)], thin);
+            // Open shackle rising on the left, arcing over, and stopping above the right side.
+            let shackle = vec![
+                pt(4.5, 6.2),
+                pt(4.5, 4.0),
+                pt(5.2, 2.5),
+                pt(7.0, 2.0),
+                pt(8.8, 2.5),
+                pt(9.5, 4.0),
+            ];
+            p.add(egui::Shape::line(shackle, stroke));
         }
     }
 }

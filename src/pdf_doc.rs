@@ -8,7 +8,7 @@ use lopdf::{Dictionary, Document, Error as LopdfError, LoadOptions, Object, Obje
 use crate::image_adjust::{ImageAdjustments, apply_adjustments};
 use crate::pdf_text_edit::{
     EditedTextRun, PageTextKind, TextOpRef, bake_edited_text_on_page,
-    bake_formatted_text_note_ops, extract_page_text_runs, strip_text_run_ops,
+    bake_formatted_text_note_ops, extract_page_text_runs, rotated_text_base_cm, strip_text_run_ops,
 };
 use crate::shapes::{ShapeAnnotation, ShapeKind, build_shape_pdf_ops};
 use crate::text_format::TextFormatStyle;
@@ -60,6 +60,8 @@ pub struct TextAnnotation {
     pub font_path: Option<PathBuf>,
     pub font_face_index: u32,
     pub box_width: Option<f32>,
+    /// Clockwise rotation around the center of the text box in display degrees (`0.0..360.0`).
+    pub rotation_deg: f32,
 }
 
 /// A semi-transparent highlight rectangle placed on a page in top-left unscaled page points.
@@ -1213,6 +1215,7 @@ impl PdfDoc {
     /// `self.dirty`, `self.saved_once`, or re-editability. Used for printing and saving.
     pub fn build_baked_pdf_bytes(&self, bake_verified_sigs: bool) -> Result<Vec<u8>, String> {
         let mut working_doc = self.document.clone();
+        working_doc.trailer.remove(b"Encrypt");
         rebuild_pages_tree(&mut working_doc, &self.page_ids)?;
         bake_annotations(
             &mut working_doc,
@@ -1257,6 +1260,44 @@ impl PdfDoc {
         self.path = Some(path.to_path_buf());
         self.saved_once = true;
         self.dirty = false;
+        Ok(())
+    }
+
+    /// Build the default permanently-unlocked output path by appending `-unlocked` before the
+    /// file extension (e.g. `report.pdf` -> `report-unlocked.pdf`).
+    pub fn unlocked_copy_path(path: &Path) -> PathBuf {
+        let stem = path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("document");
+        let ext = path
+            .extension()
+            .and_then(|e| e.to_str())
+            .filter(|e| !e.is_empty())
+            .unwrap_or("pdf");
+        let file_name = if stem.to_ascii_lowercase().ends_with("-unlocked") {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem}-unlocked.{ext}")
+        };
+        match path.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.join(file_name),
+            _ => PathBuf::from(file_name),
+        }
+    }
+
+    /// Save a permanently unlocked (password-free) copy of this PDF to `path` without altering
+    /// the currently open document's path, dirty state, or original locked file on disk.
+    pub fn save_unlocked_copy(&self, path: &Path, bake_verified_sigs: bool) -> Result<(), String> {
+        let out_bytes = self.build_baked_pdf_bytes(bake_verified_sigs)?;
+        let reloaded = Document::load_mem(&out_bytes)
+            .map_err(|err| format!("Unlocked PDF could not be verified: {err}"))?;
+        if reloaded.is_encrypted() {
+            return Err("Failed to remove PDF password protection.".to_string());
+        }
+        std::fs::write(path, &out_bytes)
+            .map_err(|err| format!("Failed to write '{}': {err}", path.display()))?;
         Ok(())
     }
 
@@ -1328,7 +1369,9 @@ impl PdfDoc {
         font_path: Option<PathBuf>,
         font_face_index: u32,
         box_width: Option<f32>,
+        rotation_deg: f32,
     ) -> bool {
+        let norm_rot = normalize_angle_deg(rotation_deg);
         let mut seen = 0usize;
         for ann in &mut self.annotations {
             if let Annotation::Text(t) = ann
@@ -1344,6 +1387,7 @@ impl PdfDoc {
                     t.font_path = font_path;
                     t.font_face_index = font_face_index;
                     t.box_width = box_width;
+                    t.rotation_deg = norm_rot;
                     self.dirty = true;
                     return true;
                 }
@@ -1770,6 +1814,7 @@ fn bake_annotations(
                 doc,
                 page_id,
                 page_index,
+                geom.crop_box,
                 geom.rotate,
                 &edited_texts,
                 &mut embedded_edit_fonts,
@@ -1850,14 +1895,31 @@ fn bake_annotations(
                     style.font_size = t.font_size.max(1.0);
                     style.color_rgb = t.color;
 
-                    let (px, py) = geom.display_point_to_pdf(t.x, t.y + style.font_size);
-                    let (a, b, c, d) = match geom.rotate.rem_euclid(360) {
-                        90 => (0.0, 1.0, -1.0, 0.0),
-                        180 => (-1.0, 0.0, 0.0, -1.0),
-                        270 => (0.0, -1.0, 1.0, 0.0),
-                        _ => (1.0, 0.0, 0.0, 1.0),
+                    let est_w = {
+                        let longest = t
+                            .text
+                            .split('\n')
+                            .map(|l| l.chars().count())
+                            .max()
+                            .unwrap_or(1)
+                            .max(1) as f32;
+                        (longest * style.font_size * 0.58 + style.indent_pt())
+                            .max(t.box_width.unwrap_or(0.0))
+                            .max(24.0)
                     };
-                    let base_cm = [a, b, c, d, f64::from(px), f64::from(py)];
+                    let est_h = {
+                        let lc = t.text.split('\n').count().max(1) as f32;
+                        (lc * style.line_height_pt())
+                            .max(style.font_size * 1.25)
+                            .max(12.0)
+                    };
+                    let base_cm = rotated_text_base_cm(
+                        geom.crop_box,
+                        geom.rotate,
+                        [t.x, t.y, est_w, est_h],
+                        style.font_size,
+                        t.rotation_deg,
+                    );
                     let box_w = f64::from(t.box_width.unwrap_or(0.0).max(0.0));
 
                     if let Some(fp) = t.font_path.as_ref().filter(|p| p.is_file()) {
@@ -2940,6 +3002,7 @@ mod tests {
             font_path: None,
             font_face_index: 0,
             box_width: None,
+            rotation_deg: 0.0,
         }));
         doc.add_annotation(Annotation::Highlight(HighlightAnnotation {
             id: next_img_id,
@@ -3322,6 +3385,7 @@ mod tests {
             font_path: None,
             font_face_index: 0,
             box_width: None,
+            rotation_deg: 0.0,
         }));
 
         let temp_path = std::env::temp_dir().join("lipi_unlocked_saved_test.pdf");
@@ -3338,6 +3402,85 @@ mod tests {
             .expect("hayro open unlocked pdf");
         assert_eq!(hayro_pdf.pages().len(), 1);
 
+        let _ = std::fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn unlocked_copy_path_appends_suffix_cleanly() {
+        assert_eq!(
+            PdfDoc::unlocked_copy_path(Path::new(r"C:\Docs\report.pdf")),
+            PathBuf::from(r"C:\Docs\report-unlocked.pdf")
+        );
+        assert_eq!(
+            PdfDoc::unlocked_copy_path(Path::new(r"C:\Docs\statement.PDF")),
+            PathBuf::from(r"C:\Docs\statement-unlocked.PDF")
+        );
+        assert_eq!(
+            PdfDoc::unlocked_copy_path(Path::new(r"C:\Docs\locked")),
+            PathBuf::from(r"C:\Docs\locked-unlocked.pdf")
+        );
+    }
+
+    #[test]
+    fn save_unlocked_copy_removes_encryption_without_mutating_source_doc() {
+        let mut raw_doc = Document::load_mem(&make_test_pdf(1)).expect("load base pdf");
+        let file_id = b"0123456789ABCDEF".to_vec();
+        raw_doc.trailer.set(
+            "ID",
+            Object::Array(vec![
+                Object::string_literal(file_id.clone()),
+                Object::string_literal(file_id),
+            ]),
+        );
+        let enc_state = lopdf::EncryptionState::try_from(lopdf::EncryptionVersion::V2 {
+            document: &raw_doc,
+            owner_password: "owner_pw",
+            user_password: "open_pw",
+            key_length: 128,
+            permissions: lopdf::Permissions::PRINTABLE,
+        })
+        .expect("build encryption state");
+        raw_doc.encrypt(&enc_state).expect("encrypt pdf");
+        let mut locked_bytes = Vec::new();
+        raw_doc.save_to(&mut locked_bytes).expect("save locked pdf");
+
+        let trust = TrustStore::default();
+        let mut unlocked = match PdfDoc::try_open_bytes(
+            locked_bytes,
+            None,
+            Some("open_pw"),
+            &trust,
+        ) {
+            OpenPdfResult::Opened(d) => d,
+            _ => panic!("expected Opened with correct password"),
+        };
+        assert!(unlocked.was_encrypted());
+
+        let uid = unlocked.page_uid_at(0).unwrap();
+        unlocked.add_annotation(Annotation::Text(TextAnnotation {
+            page_uid: uid,
+            x: 72.0,
+            y: 120.0,
+            text: "Kept in unlocked copy".to_string(),
+            font_size: 14.0,
+            color: [0, 0, 0],
+            style: TextFormatStyle::from_basic("Arial", 14.0, [0, 0, 0], false, false),
+            font_path: None,
+            font_face_index: 0,
+            box_width: None,
+            rotation_deg: 0.0,
+        }));
+        assert!(unlocked.is_dirty());
+
+        let temp_path = std::env::temp_dir().join("lipi_perm_unlocked_copy_test.pdf");
+        unlocked
+            .save_unlocked_copy(&temp_path, false)
+            .expect("save unlocked copy");
+        assert!(unlocked.is_dirty());
+        assert!(unlocked.was_encrypted());
+
+        let reopened = PdfDoc::open_path(&temp_path).expect("reopen without password");
+        assert!(!reopened.was_encrypted());
         let _ = std::fs::remove_file(&temp_path);
     }
 
@@ -3557,6 +3700,7 @@ mod tests {
             font_path,
             font_face_index: 0,
             box_width: Some(220.0),
+            rotation_deg: 0.0,
         }));
 
         let temp_path = std::env::temp_dir().join("lipi_formatted_text_test.pdf");
@@ -3684,6 +3828,7 @@ mod tests {
             font_path: None,
             font_face_index: 0,
             box_width: None,
+            rotation_deg: 0.0,
         }));
         let saved_bytes = plain.build_baked_pdf_bytes(false).expect("bake text pdf");
         let reopened =

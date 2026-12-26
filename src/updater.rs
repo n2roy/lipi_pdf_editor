@@ -3,6 +3,7 @@
 //! Uses Windows `curl.exe` over HTTPS (zero extra Cargo dependencies) and parses the
 //! latest release payload strictly for tag version and `.exe` installer download URLs.
 
+use std::path::{Path, PathBuf};
 use std::sync::mpsc;
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
@@ -39,6 +40,18 @@ pub enum UpdateCheckResult {
     Error(String),
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum UpdateDownloadResult {
+    Ready {
+        info: UpdateInfo,
+        installer_path: PathBuf,
+    },
+    Error {
+        info: UpdateInfo,
+        message: String,
+    },
+}
+
 /// Start a non-blocking GitHub Releases check on a background thread.
 pub fn spawn_update_check(ctx: eframe::egui::Context) -> mpsc::Receiver<UpdateCheckResult> {
     let (tx, rx) = mpsc::channel();
@@ -48,6 +61,254 @@ pub fn spawn_update_check(ctx: eframe::egui::Context) -> mpsc::Receiver<UpdateCh
         ctx.request_repaint();
     });
     rx
+}
+
+/// Download the update installer `.exe` into `%TEMP%\lipi_pdf_updates\` on a background thread
+/// using Windows `curl.exe` (zero extra dependencies, zero browser prompts).
+pub fn spawn_update_download(
+    ctx: eframe::egui::Context,
+    info: UpdateInfo,
+) -> mpsc::Receiver<UpdateDownloadResult> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let res = download_installer(&info);
+        let _ = tx.send(res);
+        ctx.request_repaint();
+    });
+    rx
+}
+
+fn download_installer(info: &UpdateInfo) -> UpdateDownloadResult {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let Some(url) = info.installer_url.as_deref() else {
+            return UpdateDownloadResult::Error {
+                info: info.clone(),
+                message: "No installer download URL found for this release".to_string(),
+            };
+        };
+        if !url.starts_with("https://") {
+            return UpdateDownloadResult::Error {
+                info: info.clone(),
+                message: "Refusing non-HTTPS installer URL".to_string(),
+            };
+        }
+        let raw_name = info
+            .installer_name
+            .as_deref()
+            .unwrap_or("LipiPDFEditor-Update.exe");
+        let safe_name = sanitize_installer_filename(raw_name);
+        let dir = std::env::temp_dir().join("lipi_pdf_updates");
+        if let Err(e) = std::fs::create_dir_all(&dir) {
+            return UpdateDownloadResult::Error {
+                info: info.clone(),
+                message: format!("Failed to create temp update folder: {e}"),
+            };
+        }
+        let dest_path = dir.join(safe_name);
+        let part_path = dir.join(format!("{}.part", dest_path.file_name().unwrap().to_string_lossy()));
+        let _ = std::fs::remove_file(&part_path);
+
+        let curl = if Path::new(r"C:\Windows\System32\curl.exe").is_file() {
+            r"C:\Windows\System32\curl.exe"
+        } else {
+            "curl.exe"
+        };
+        let ua = format!("Lipi-PDF-Editor/{CURRENT_VERSION}");
+        let output = match std::process::Command::new(curl)
+            .args([
+                "-sSL",
+                "--fail",
+                "--max-time",
+                "180",
+                "-A",
+                &ua,
+                "-o",
+                &part_path.to_string_lossy(),
+                url,
+            ])
+            .creation_flags(CREATE_NO_WINDOW)
+            .output()
+        {
+            Ok(o) => o,
+            Err(e) => {
+                return UpdateDownloadResult::Error {
+                    info: info.clone(),
+                    message: format!("Failed to start curl for update download: {e}"),
+                };
+            }
+        };
+
+        if !output.status.success() {
+            let _ = std::fs::remove_file(&part_path);
+            let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+            return UpdateDownloadResult::Error {
+                info: info.clone(),
+                message: if err.is_empty() {
+                    "Update download failed (check internet connection)".to_string()
+                } else {
+                    format!("Update download failed: {err}")
+                },
+            };
+        }
+
+        if let Err(msg) = validate_downloaded_installer(&part_path) {
+            let _ = std::fs::remove_file(&part_path);
+            return UpdateDownloadResult::Error {
+                info: info.clone(),
+                message: msg,
+            };
+        }
+
+        let _ = std::fs::remove_file(&dest_path);
+        if let Err(e) = std::fs::rename(&part_path, &dest_path) {
+            let _ = std::fs::remove_file(&part_path);
+            return UpdateDownloadResult::Error {
+                info: info.clone(),
+                message: format!("Failed to finalize downloaded installer: {e}"),
+            };
+        }
+
+        UpdateDownloadResult::Ready {
+            info: info.clone(),
+            installer_path: dest_path,
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        UpdateDownloadResult::Error {
+            info: info.clone(),
+            message: "Auto-update is currently supported on Windows".to_string(),
+        }
+    }
+}
+
+pub fn sanitize_installer_filename(name: &str) -> String {
+    let base = Path::new(name)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("LipiPDFEditor-Update.exe");
+    let filtered: String = base
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+        .collect();
+    if filtered.is_empty() || !filtered.to_ascii_lowercase().ends_with(".exe") {
+        "LipiPDFEditor-Update.exe".to_string()
+    } else {
+        filtered
+    }
+}
+
+fn validate_downloaded_installer(path: &Path) -> Result<(), String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|e| format!("Downloaded installer missing: {e}"))?;
+    if meta.len() < 100_000 {
+        return Err("Downloaded update file is unexpectedly small or incomplete".to_string());
+    }
+    let mut header = [0u8; 2];
+    let mut f = std::fs::File::open(path)
+        .map_err(|e| format!("Could not read downloaded installer: {e}"))?;
+    use std::io::Read as _;
+    f.read_exact(&mut header)
+        .map_err(|e| format!("Could not verify downloaded installer header: {e}"))?;
+    if header != *b"MZ" {
+        return Err("Downloaded update is not a valid Windows executable".to_string());
+    }
+    Ok(())
+}
+
+/// Detect whether an installer `.exe` was packaged with Inno Setup or NSIS and return the
+/// appropriate silent-install flags (no wizard or finish prompts).
+pub fn silent_installer_args(installer_path: &Path) -> &'static str {
+    if let Ok(bytes) = std::fs::read(installer_path) {
+        if contains_ascii_bytes(&bytes, b"Inno Setup") {
+            return "/VERYSILENT /SUPPRESSMSGBOXES /NORESTART /CLOSEAPPLICATIONS";
+        }
+        if contains_ascii_bytes(&bytes, b"Nullsoft") {
+            return "/S";
+        }
+    }
+    // Default to NSIS silent flag (matching our current release installer).
+    "/S"
+}
+
+fn contains_ascii_bytes(haystack: &[u8], needle: &[u8]) -> bool {
+    if needle.is_empty() || haystack.len() < needle.len() {
+        return false;
+    }
+    haystack.windows(needle.len()).any(|w| w == needle)
+}
+
+/// Spawn a detached hidden helper script that waits for this process to exit, runs the
+/// downloaded installer silently with zero prompts, and automatically relaunches the app.
+pub fn launch_silent_update_and_relaunch(installer_path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const DETACHED_PROCESS: u32 = 0x0000_0008;
+
+        let pid = std::process::id();
+        let current_exe = std::env::current_exe()
+            .unwrap_or_else(|_| PathBuf::from(r"C:\Program Files\Lipi PDF Editor\lipi_pdf_editor.exe"));
+        let args = silent_installer_args(installer_path);
+
+        let ps_escape = |s: &str| s.replace('\'', "''");
+        let inst_str = ps_escape(&installer_path.to_string_lossy());
+        let exe_str = ps_escape(&current_exe.to_string_lossy());
+
+        let script = format!(
+            "$ErrorActionPreference = 'SilentlyContinue'\n\
+             $targetPid = {pid}\n\
+             for ($i = 0; $i -lt 120; $i++) {{\n\
+                 if (-not (Get-Process -Id $targetPid -ErrorAction SilentlyContinue)) {{ break }}\n\
+                 Start-Sleep -Milliseconds 250\n\
+             }}\n\
+             $installer = '{inst_str}'\n\
+             $proc = Start-Process -FilePath $installer -ArgumentList '{args}' -Wait -PassThru -WindowStyle Hidden\n\
+             $candidates = @(\n\
+                 '{exe_str}',\n\
+                 (Join-Path $env:ProgramFiles 'Lipi PDF Editor\\lipi_pdf_editor.exe'),\n\
+                 (Join-Path ${{env:ProgramFiles(x86)}} 'Lipi PDF Editor\\lipi_pdf_editor.exe')\n\
+             )\n\
+             $launch = $candidates | Where-Object {{ $_ -and (Test-Path $_) }} | Select-Object -First 1\n\
+             if ($launch) {{\n\
+                 Start-Process -FilePath $launch\n\
+             }}\n\
+             Remove-Item -LiteralPath $installer -Force -ErrorAction SilentlyContinue\n\
+             Remove-Item -LiteralPath $PSCommandPath -Force -ErrorAction SilentlyContinue\n"
+        );
+
+        let script_path = std::env::temp_dir()
+            .join("lipi_pdf_updates")
+            .join("apply_update.ps1");
+        if let Some(parent) = script_path.parent() {
+            std::fs::create_dir_all(parent)
+                .map_err(|e| format!("Failed to prepare updater directory: {e}"))?;
+        }
+        std::fs::write(&script_path, script)
+            .map_err(|e| format!("Failed to write updater script: {e}"))?;
+
+        std::process::Command::new("powershell.exe")
+            .args([
+                "-NoProfile",
+                "-ExecutionPolicy",
+                "Bypass",
+                "-WindowStyle",
+                "Hidden",
+                "-File",
+                &script_path.to_string_lossy(),
+            ])
+            .creation_flags(CREATE_NO_WINDOW | DETACHED_PROCESS)
+            .spawn()
+            .map_err(|e| format!("Failed to launch updater helper: {e}"))?;
+        Ok(())
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = installer_path;
+        Err("Silent self-update is currently supported on Windows".to_string())
+    }
 }
 
 fn check_github_latest_release(current_version: &str) -> UpdateCheckResult {
@@ -394,5 +655,20 @@ mod tests {
             parse_github_installer_dir_json(dir_json, "1.0.3"),
             UpdateCheckResult::UpToDate { .. }
         ));
+    }
+
+    #[test]
+    fn sanitizes_installer_names_and_detects_silent_flags() {
+        assert_eq!(
+            sanitize_installer_filename("../LipiPDFEditor-Setup-1.0.5.exe"),
+            "LipiPDFEditor-Setup-1.0.5.exe"
+        );
+        assert_eq!(
+            sanitize_installer_filename("bad/name.txt"),
+            "LipiPDFEditor-Update.exe"
+        );
+        assert!(contains_ascii_bytes(b"xxInno Setupxx", b"Inno Setup"));
+        assert!(contains_ascii_bytes(b"xxNullsoftxx", b"Nullsoft"));
+        assert!(!contains_ascii_bytes(b"plain binary", b"Inno Setup"));
     }
 }

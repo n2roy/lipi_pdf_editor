@@ -40,7 +40,8 @@ use crate::signature::{
 };
 use crate::updater::{
     CURRENT_VERSION, DEVELOPER_NAME, GITHUB_PROFILE_URL, GITHUB_RELEASES_PAGE_URL,
-    GITHUB_REPO_URL, UpdateCheckResult, spawn_update_check,
+    GITHUB_REPO_URL, UpdateCheckResult, UpdateDownloadResult, UpdateInfo,
+    launch_silent_update_and_relaunch, spawn_update_check, spawn_update_download,
 };
 use crate::text_format::{
     HIGHLIGHT_COLOR_SWATCHES, LINE_SPACING_PRESETS, MAX_FONT_SIZE_PT, MAX_INDENT_LEVEL,
@@ -310,6 +311,13 @@ struct TextBoxMoveDrag {
     start_offset: [f32; 2],
 }
 
+#[derive(Clone, Copy, Debug)]
+struct TextBoxRotateDrag {
+    center_screen: egui::Pos2,
+    start_angle_rad: f32,
+    orig_rotation_deg: f32,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum TextColorPickTarget {
     Text,
@@ -333,8 +341,12 @@ struct ActiveTextEdit {
     box_height_pt: Option<f32>,
     /// Live drag offset `[dx, dy]` in PDF points from original anchor.
     offset_pt: [f32; 2],
+    /// Clockwise rotation angle in degrees (`0..360`).
+    rotation_deg: f32,
     move_drag: Option<TextBoxMoveDrag>,
     resize_drag: Option<TextBoxResizeDrag>,
+    rotate_drag: Option<TextBoxRotateDrag>,
+    text_select_anchor: Option<egui::text::CCursor>,
     focus_requested: bool,
     /// Suppresses immediate outside-click commit on the exact click that opened this box.
     just_opened: bool,
@@ -399,8 +411,18 @@ struct ParkedDocument {
 }
 
 enum CloseConfirmState {
-    SingleTab { tab_id: u64, file_name: String },
-    ExitApp { dirty_files: Vec<(u64, String)> },
+    SingleTab {
+        tab_id: u64,
+        file_name: String,
+    },
+    ExitApp {
+        dirty_files: Vec<(u64, String)>,
+    },
+    UpdateApp {
+        info: UpdateInfo,
+        installer_path: PathBuf,
+        dirty_files: Vec<(u64, String)>,
+    },
 }
 
 pub struct LipiApp {
@@ -426,6 +448,10 @@ pub struct LipiApp {
     update_check_rx: Option<mpsc::Receiver<UpdateCheckResult>>,
     update_check_is_startup: bool,
     update_check_result: Option<UpdateCheckResult>,
+    update_download_rx: Option<mpsc::Receiver<UpdateDownloadResult>>,
+    update_downloading_version: Option<String>,
+    pending_ready_update: Option<(UpdateInfo, PathBuf)>,
+    update_download_error: Option<String>,
 
     // Active document state
     doc: Option<PdfDoc>,
@@ -443,6 +469,8 @@ pub struct LipiApp {
     text_picking_color: Option<TextColorPickTarget>,
     text_color_modal: Option<TextColorModal>,
     last_editor_screen_rect: Option<egui::Rect>,
+    /// Exact `(center_screen, size_screen, rotation_deg)` of the rotated inline text editor.
+    last_editor_rotated: Option<(egui::Pos2, egui::Vec2, f32)>,
     /// Prevents the mouse-release `clicked()` event of an outside-click that commits a non-empty
     /// Add Text box from immediately spawning a brand-new text box on the next frame.
     suppress_add_text_click: bool,
@@ -519,6 +547,7 @@ pub struct LipiApp {
     show_signature_badges: bool,
     bake_verified_sigs_on_save: bool,
     show_signatures_window: bool,
+    show_unlock_confirm: bool,
 
     // UI state
     app_logo_tex: Option<egui::TextureHandle>,
@@ -566,6 +595,10 @@ impl LipiApp {
             update_check_rx: None,
             update_check_is_startup: false,
             update_check_result: None,
+            update_download_rx: None,
+            update_downloading_version: None,
+            pending_ready_update: None,
+            update_download_error: None,
             doc: None,
             renderer: PdfRenderer::new(),
             current_page: 0,
@@ -579,6 +612,7 @@ impl LipiApp {
             text_picking_color: None,
             text_color_modal: None,
             last_editor_screen_rect: None,
+            last_editor_rotated: None,
             suppress_add_text_click: false,
             font_index: None,
             loaded_egui_fonts: HashMap::new(),
@@ -630,6 +664,7 @@ impl LipiApp {
             show_signature_badges: true,
             bake_verified_sigs_on_save: true,
             show_signatures_window: false,
+            show_unlock_confirm: false,
             app_logo_tex: load_app_logo_texture(ctx),
             show_pages_panel: true,
             dragging_page_index: None,
@@ -1268,6 +1303,7 @@ impl LipiApp {
             self.clear_overlay_caches();
             self.show_metadata = false;
             self.show_signatures_window = false;
+            self.show_unlock_confirm = false;
 
             if !self.tab_order.is_empty() {
                 let fallback_idx = order_pos.min(self.tab_order.len() - 1);
@@ -1373,6 +1409,7 @@ impl LipiApp {
                 self.show_pages_panel = true;
                 self.show_metadata = false;
                 self.show_signatures_window = false;
+            self.show_unlock_confirm = false;
                 if let Some(p) = opened_path {
                     self.record_recent_file(p);
                 }
@@ -1533,6 +1570,7 @@ impl LipiApp {
     fn cancel_active_text_edit(&mut self) {
         self.text_picking_color = None;
         self.last_editor_screen_rect = None;
+        self.last_editor_rotated = None;
         self.suppress_add_text_click = false;
         if self.active_text_edit.take().is_some() {
             self.refresh_current_page_text_preview();
@@ -1594,7 +1632,7 @@ impl LipiApp {
             }
         };
 
-        let (draft_text, style, existing_edit_id, saved_box_w, saved_offset) =
+        let (draft_text, style, existing_edit_id, saved_box_w, saved_offset, saved_rotation) =
             if let Some(ed) = existing_edit {
                 let mut st = ed.style;
                 st.font_size = ed.font_size;
@@ -1602,7 +1640,14 @@ impl LipiApp {
                 if st.font_family.trim().is_empty() {
                     st.font_family = family_name;
                 }
-                (ed.new_text, st, Some(ed.id), ed.box_width, ed.offset_pt)
+                (
+                    ed.new_text,
+                    st,
+                    Some(ed.id),
+                    ed.box_width,
+                    ed.offset_pt,
+                    ed.rotation_deg,
+                )
             } else {
                 let st = TextFormatStyle::from_basic(
                     family_name,
@@ -1611,7 +1656,7 @@ impl LipiApp {
                     run.requested_font.is_bold,
                     run.requested_font.is_italic,
                 );
-                (run.text.clone(), st, None, None, [0.0, 0.0])
+                (run.text.clone(), st, None, None, [0.0, 0.0], 0.0)
             };
 
         self.text_picking_color = None;
@@ -1630,8 +1675,11 @@ impl LipiApp {
             box_width_pt: saved_box_w,
             box_height_pt: None,
             offset_pt: saved_offset,
+            rotation_deg: saved_rotation.rem_euclid(360.0),
             move_drag: None,
             resize_drag: None,
+            rotate_drag: None,
+            text_select_anchor: None,
             focus_requested: true,
             just_opened: true,
         });
@@ -1642,6 +1690,7 @@ impl LipiApp {
     fn commit_active_text_edit(&mut self) {
         self.text_picking_color = None;
         self.last_editor_screen_rect = None;
+        self.last_editor_rotated = None;
         let Some(edit) = self.active_text_edit.take() else {
             return;
         };
@@ -1672,7 +1721,8 @@ impl LipiApp {
                     && edit.style.align == TextAlign::Left
                     && edit.style.indent_level == 0
                     && edit.box_width_pt.is_none()
-                    && edit.offset_pt == [0.0, 0.0];
+                    && edit.offset_pt == [0.0, 0.0]
+                    && edit.rotation_deg.abs() < 0.05;
                 if is_noop {
                     self.refresh_current_page_text_preview();
                     return;
@@ -1699,6 +1749,7 @@ impl LipiApp {
                     style,
                     box_width: edit.box_width_pt,
                     offset_pt: edit.offset_pt,
+                    rotation_deg: edit.rotation_deg.rem_euclid(360.0),
                 };
                 if let Some(doc) = self.doc.as_mut() {
                     doc.upsert_edited_text(edited);
@@ -1751,6 +1802,7 @@ impl LipiApp {
                             font_path,
                             font_face_index,
                             edit.box_width_pt.or(box_width),
+                            edit.rotation_deg,
                         );
                     }
                 }
@@ -1765,6 +1817,7 @@ impl LipiApp {
     fn delete_active_text_edit(&mut self) {
         self.text_picking_color = None;
         self.last_editor_screen_rect = None;
+        self.last_editor_rotated = None;
         self.suppress_add_text_click = false;
         let Some(edit) = self.active_text_edit.take() else {
             return;
@@ -1841,6 +1894,7 @@ impl LipiApp {
                     style,
                     box_width: edit.box_width_pt,
                     offset_pt: edit.offset_pt,
+                    rotation_deg: edit.rotation_deg.rem_euclid(360.0),
                 };
                 if let Some(doc) = self.doc.as_mut() {
                     doc.upsert_edited_text(deleted);
@@ -2003,8 +2057,11 @@ impl LipiApp {
             box_width_pt: None,
             box_height_pt: None,
             offset_pt: [0.0, 0.0],
+            rotation_deg: 0.0,
             move_drag: None,
             resize_drag: None,
+            rotate_drag: None,
+            text_select_anchor: None,
             focus_requested: true,
             just_opened: true,
         });
@@ -3248,6 +3305,36 @@ impl LipiApp {
                                     self.show_signatures_window = !self.show_signatures_window;
                                 }
 
+                                let has_encrypted_doc =
+                                    self.doc.as_ref().is_some_and(PdfDoc::was_encrypted);
+                                if has_encrypted_doc {
+                                    let unlock_col = if dark {
+                                        egui::Color32::from_rgb(245, 195, 78)
+                                    } else {
+                                        egui::Color32::from_rgb(176, 108, 0)
+                                    };
+                                    let uresp = ui
+                                        .add(egui::Button::new(
+                                            egui::RichText::new("     Unlock PDF").color(unlock_col),
+                                        ))
+                                        .on_hover_text(
+                                            "Permanently remove password protection and save an unlocked copy",
+                                        );
+                                    crate::icons::paint_icon(
+                                        ui.painter(),
+                                        egui::Rect::from_center_size(
+                                            egui::pos2(uresp.rect.left() + 12.0, uresp.rect.center().y),
+                                            egui::vec2(14.0, 14.0),
+                                        ),
+                                        IconKind::Unlock,
+                                        unlock_col,
+                                        dark,
+                                    );
+                                    if uresp.clicked() {
+                                        self.show_unlock_confirm = true;
+                                    }
+                                }
+
                                 if icon_button(ui, has_doc, IconKind::Info, "Info").clicked() {
                                     self.show_metadata = !self.show_metadata;
                                 }
@@ -3947,6 +4034,31 @@ impl LipiApp {
                                             open_color_modal = res.open_color_modal;
                                             start_color_pick = res.start_color_pick;
                                             ui.separator();
+                                            ui.label("Rot:");
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut edit.rotation_deg)
+                                                        .speed(0.5)
+                                                        .max_decimals(1)
+                                                        .suffix("°"),
+                                                )
+                                                .on_hover_text(
+                                                    "Rotate text box in degrees (or drag outside any corner; hold Shift to snap 15°)",
+                                                )
+                                                .changed()
+                                            {
+                                                edit.rotation_deg =
+                                                    edit.rotation_deg.rem_euclid(360.0);
+                                            }
+                                            if edit.rotation_deg.abs() > 0.05
+                                                && ui
+                                                    .small_button("0°")
+                                                    .on_hover_text("Reset text rotation to 0°")
+                                                    .clicked()
+                                            {
+                                                edit.rotation_deg = 0.0;
+                                            }
+                                            ui.separator();
                                             if ui
                                                 .add(
                                                     egui::Button::new(
@@ -4083,6 +4195,31 @@ impl LipiApp {
                                             do_refresh_fonts = res.refresh_fonts;
                                             open_color_modal = res.open_color_modal;
                                             start_color_pick = res.start_color_pick;
+                                            ui.separator();
+                                            ui.label("Rot:");
+                                            if ui
+                                                .add(
+                                                    egui::DragValue::new(&mut edit.rotation_deg)
+                                                        .speed(0.5)
+                                                        .max_decimals(1)
+                                                        .suffix("°"),
+                                                )
+                                                .on_hover_text(
+                                                    "Rotate text box in degrees (or drag outside any corner; hold Shift to snap 15°)",
+                                                )
+                                                .changed()
+                                            {
+                                                edit.rotation_deg =
+                                                    edit.rotation_deg.rem_euclid(360.0);
+                                            }
+                                            if edit.rotation_deg.abs() > 0.05
+                                                && ui
+                                                    .small_button("0°")
+                                                    .on_hover_text("Reset text rotation to 0°")
+                                                    .clicked()
+                                            {
+                                                edit.rotation_deg = 0.0;
+                                            }
                                             ui.separator();
                                             if ui
                                                 .add(
@@ -5403,6 +5540,7 @@ impl LipiApp {
                     loaded_italic,
                     t.box_width.unwrap_or(0.0),
                     t.box_width,
+                    t.rotation_deg,
                     zoom,
                     1.0,
                 );
@@ -5445,6 +5583,7 @@ impl LipiApp {
                     loaded_italic,
                     e.box_width.unwrap_or(bw),
                     e.box_width,
+                    e.rotation_deg,
                     zoom,
                     1.0,
                 );
@@ -5982,7 +6121,8 @@ impl LipiApp {
 
         // Click anywhere on the PDF canvas outside the active text box to commit (like Enter).
         if let Some(edit) = self.active_text_edit.as_ref() {
-            let dragging_box = edit.resize_drag.is_some() || edit.move_drag.is_some();
+            let dragging_box =
+                edit.resize_drag.is_some() || edit.move_drag.is_some() || edit.rotate_drag.is_some();
             let just_opened = edit.just_opened;
             let modal_open = self.text_color_modal.is_some()
                 || self.print_modal.is_some()
@@ -6003,13 +6143,19 @@ impl LipiApp {
                 && pointer_in_canvas
                 && let Some(pos) = click_pos
             {
-                let inside_editor = self.last_editor_screen_rect.is_some_and(|r| {
-                    egui::Rect::from_min_max(
-                        r.min - egui::vec2(14.0, 28.0),
-                        r.max + egui::vec2(14.0, 14.0),
-                    )
-                    .contains(pos)
-                });
+                let inside_editor = if let Some((center, size, rot_deg)) = self.last_editor_rotated
+                {
+                    point_in_rotated_editor_or_controls(pos, center, size, rot_deg)
+                } else {
+                    self.last_editor_screen_rect.is_some_and(|r| {
+                        let inflated = egui::Rect::from_min_max(
+                            r.min - egui::vec2(14.0, 28.0),
+                            r.max + egui::vec2(14.0, 14.0),
+                        );
+                        inflated.contains(pos)
+                            || hit_corner_rotate_zone(pos, r.center(), r.size(), 0.0).is_some()
+                    })
+                };
                 if !inside_editor {
                     let suppress = self.active_text_edit.as_ref().is_some_and(|e| {
                         should_suppress_click_after_commit(
@@ -6087,11 +6233,11 @@ impl LipiApp {
                         LipiTextHit::AddedNote { .. } => egui::Color32::from_rgb(230, 145, 35),
                         LipiTextHit::EditedRun { .. } => egui::Color32::from_rgb(40, 165, 85),
                     };
-                    painter.rect_stroke(
+                    paint_rotated_rect_outline(
+                        painter,
                         screen_rect.expand(1.5),
-                        egui::CornerRadius::same(2),
+                        hit.rotation_deg(),
                         egui::Stroke::new(1.2, color),
-                        egui::StrokeKind::Outside,
                     );
                 } else if let Some(run) = &saved_hover_run {
                     ctx.set_cursor_icon(egui::CursorIcon::Text);
@@ -6156,6 +6302,7 @@ impl LipiApp {
                             li,
                             0.0,
                             None,
+                            0.0,
                             self.zoom,
                             0.62,
                         );
@@ -6206,6 +6353,7 @@ impl LipiApp {
                                     font_path: font_path.clone(),
                                     font_face_index,
                                     box_width: None,
+                                    rotation_deg: 0.0,
                                 }));
                             }
                             self.active_text_edit = Some(ActiveTextEdit {
@@ -6224,8 +6372,11 @@ impl LipiApp {
                                 box_width_pt: None,
                                 box_height_pt: None,
                                 offset_pt: [0.0, 0.0],
+                                rotation_deg: 0.0,
                                 move_drag: None,
                                 resize_drag: None,
+                                rotate_drag: None,
+            text_select_anchor: None,
                                 focus_requested: true,
                                 just_opened: true,
                             });
@@ -6242,6 +6393,7 @@ impl LipiApp {
                                 font_path,
                                 font_face_index,
                                 box_width: None,
+                                rotation_deg: 0.0,
                             }));
                             self.push_undo(page_uid, UndoEntry::LastAdded);
                             self.set_status("Added formatted text annotation", false);
@@ -7359,10 +7511,11 @@ impl LipiApp {
                 remaining_notes = remaining_notes.saturating_sub(1);
                 let note_idx = remaining_notes;
                 let rect = added_text_hit_rect(t);
-                if rect.contains(pt) {
+                if point_in_rotated_rect(pt, rect_to_array(rect), t.rotation_deg) {
                     Some(SelectTopHit::Text(LipiTextHit::AddedNote {
                         page_uid: t.page_uid,
                         note_idx,
+                        rotation_deg: t.rotation_deg,
                         note: t.clone(),
                         rect,
                     }))
@@ -7372,10 +7525,11 @@ impl LipiApp {
             }
             Annotation::EditedText(e) => {
                 let rect = edited_text_hit_rect(e);
-                if rect.contains(pt) {
+                if point_in_rotated_rect(pt, rect_to_array(rect), e.rotation_deg) {
                     Some(SelectTopHit::Text(LipiTextHit::EditedRun {
                         edited: e.clone(),
                         rect,
+                        rotation_deg: e.rotation_deg,
                     }))
                 } else {
                     None
@@ -7437,11 +7591,11 @@ impl LipiApp {
                     LipiTextHit::AddedNote { .. } => egui::Color32::from_rgb(230, 145, 35),
                     LipiTextHit::EditedRun { .. } => egui::Color32::from_rgb(40, 165, 85),
                 };
-                painter.rect_stroke(
+                paint_rotated_rect_outline(
+                    painter,
                     screen_rect.expand(1.5),
-                    egui::CornerRadius::same(2),
+                    hit.rotation_deg(),
                     egui::Stroke::new(1.2, color),
-                    egui::StrokeKind::Outside,
                 );
                 if primary_pressed {
                     self.open_lipi_text_hit(ctx, hit);
@@ -7581,7 +7735,7 @@ impl eframe::App for LipiApp {
         }
 
         self.handle_drag_and_drop(&ctx);
-        if self.pending_close_confirm.is_none() {
+        if self.pending_close_confirm.is_none() && !self.show_unlock_confirm {
             self.handle_shortcuts(&ctx);
         }
 
@@ -7598,8 +7752,9 @@ impl eframe::App for LipiApp {
         self.show_missing_font_modal(&ctx);
         self.show_text_color_picker_modal(&ctx);
         self.show_print_modal(&ctx);
-        self.poll_update_check();
+        self.poll_update_check(&ctx);
         self.show_about_modal(&ctx);
+        self.show_unlock_confirm_modal(&ctx);
         self.show_close_confirm_modal(&ctx);
     }
 }
@@ -7683,8 +7838,11 @@ impl LipiApp {
             box_width_pt: note.box_width,
             box_height_pt: None,
             offset_pt: [0.0, 0.0],
+            rotation_deg: note.rotation_deg.rem_euclid(360.0),
             move_drag: None,
             resize_drag: None,
+            rotate_drag: None,
+            text_select_anchor: None,
             focus_requested: true,
             just_opened: true,
         });
@@ -7747,25 +7905,29 @@ impl LipiApp {
 
         for run in &runs {
             let existing = edited_map.get(&run.id);
-            let hit_rect_pt = if let Some(ed) = existing {
-                edited_text_hit_rect(ed)
+            let (hit_rect_pt, rot_deg) = if let Some(ed) = existing {
+                (edited_text_hit_rect(ed), ed.rotation_deg)
             } else {
                 let [bx, by, bw, bh] = run.display_bbox;
-                egui::Rect::from_min_size(egui::pos2(bx, by), egui::vec2(bw, bh))
+                (
+                    egui::Rect::from_min_size(egui::pos2(bx, by), egui::vec2(bw, bh)),
+                    0.0,
+                )
             };
             let rect = self.image_screen_rect(page_origin, rect_to_array(hit_rect_pt));
-            let hit = hover_pt.is_some_and(|p| hit_rect_pt.contains(p));
+            let hit =
+                hover_pt.is_some_and(|p| point_in_rotated_rect(p, rect_to_array(hit_rect_pt), rot_deg));
             let is_edited = existing.is_some();
 
             if is_edited {
                 if hit && !modal_open {
                     hovered_any = true;
                 }
-                painter.rect_stroke(
+                paint_rotated_rect_outline(
+                    painter,
                     rect.expand(1.5),
-                    egui::CornerRadius::same(2),
+                    rot_deg,
                     egui::Stroke::new(1.2, egui::Color32::from_rgb(40, 165, 85)),
-                    egui::StrokeKind::Outside,
                 );
             } else if hit && !modal_open {
                 hovered_any = true;
@@ -7782,7 +7944,11 @@ impl LipiApp {
                 );
             }
 
-            if !modal_open && clicked_pt.is_some_and(|cp| hit_rect_pt.contains(cp)) {
+            if !modal_open
+                && clicked_pt.is_some_and(|cp| {
+                    point_in_rotated_rect(cp, rect_to_array(hit_rect_pt), rot_deg)
+                })
+            {
                 click_run = Some((run.clone(), existing.cloned()));
             }
         }
@@ -7792,16 +7958,23 @@ impl LipiApp {
             for ed in edited_map.values() {
                 let hit_rect_pt = edited_text_hit_rect(ed);
                 let rect = self.image_screen_rect(page_origin, rect_to_array(hit_rect_pt));
-                if hover_pt.is_some_and(|p| hit_rect_pt.contains(p)) && !modal_open {
+                if hover_pt.is_some_and(|p| {
+                    point_in_rotated_rect(p, rect_to_array(hit_rect_pt), ed.rotation_deg)
+                }) && !modal_open
+                {
                     hovered_any = true;
                 }
-                painter.rect_stroke(
+                paint_rotated_rect_outline(
+                    painter,
                     rect.expand(1.5),
-                    egui::CornerRadius::same(2),
+                    ed.rotation_deg,
                     egui::Stroke::new(1.2, egui::Color32::from_rgb(40, 165, 85)),
-                    egui::StrokeKind::Outside,
                 );
-                if !modal_open && clicked_pt.is_some_and(|cp| hit_rect_pt.contains(cp)) {
+                if !modal_open
+                    && clicked_pt.is_some_and(|cp| {
+                        point_in_rotated_rect(cp, rect_to_array(hit_rect_pt), ed.rotation_deg)
+                    })
+                {
                     click_run = Some((ed.original.clone(), Some(ed.clone())));
                 }
             }
@@ -7816,17 +7989,23 @@ impl LipiApp {
                     page_origin + hit_rect_pt.min.to_vec2() * zoom,
                     hit_rect_pt.size() * zoom,
                 );
-                let hit = hover_pt.is_some_and(|p| hit_rect_pt.contains(p));
+                let hit = hover_pt.is_some_and(|p| {
+                    point_in_rotated_rect(p, rect_to_array(hit_rect_pt), t.rotation_deg)
+                });
                 if hit && !modal_open {
                     hovered_any = true;
-                    painter.rect_stroke(
+                    paint_rotated_rect_outline(
+                        painter,
                         rect.expand(1.5),
-                        egui::CornerRadius::same(2),
+                        t.rotation_deg,
                         egui::Stroke::new(1.2, egui::Color32::from_rgb(230, 145, 35)),
-                        egui::StrokeKind::Outside,
                     );
                 }
-                if !modal_open && clicked_pt.is_some_and(|cp| hit_rect_pt.contains(cp)) {
+                if !modal_open
+                    && clicked_pt.is_some_and(|cp| {
+                        point_in_rotated_rect(cp, rect_to_array(hit_rect_pt), t.rotation_deg)
+                    })
+                {
                     click_note = Some((t.page_uid, note_idx, t.clone()));
                 }
                 note_idx += 1;
@@ -7898,6 +8077,7 @@ impl LipiApp {
     ) {
         let Some(edit) = self.active_text_edit.as_mut() else {
             self.last_editor_screen_rect = None;
+        self.last_editor_rotated = None;
             return;
         };
         let zoom = self.zoom;
@@ -8062,6 +8242,470 @@ impl LipiApp {
             f32::INFINITY
         };
 
+        let (ptr_pos, primary_pressed, primary_down, shift_down) = ctx.input(|i| {
+            (
+                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
+                i.pointer.primary_pressed(),
+                i.pointer.primary_down(),
+                i.modifiers.shift,
+            )
+        });
+        let accent = egui::Color32::from_rgb(34, 118, 210);
+        let editor_widget_id = egui::Id::unique("lipi_inline_text_edit_widget");
+        let modal_open = self.text_picking_color.is_some()
+            || self.text_color_modal.is_some()
+            || self.print_modal.is_some()
+            || self.show_unlock_confirm;
+
+        // When rotated (or actively dragging a corner to rotate), edit DIRECTLY at the rotated
+        // position with NO upright default box — including rotated Move pill, degree pill,
+        // resize handles, selection highlights, blinking caret, and corner rotate cursor!
+        let use_rotated_editor = edit.rotation_deg.abs() > 0.05 || edit.rotate_drag.is_some();
+        if use_rotated_editor {
+            // Keep a hidden, focused TextEdit with the SAME widget ID off-canvas so keyboard
+            // input, IME, arrow keys, selection, clipboard, and undo work 100% natively!
+            let font_for_layouter = font_id.clone();
+            let mut hidden_layouter =
+                move |ui: &egui::Ui, buf: &dyn egui::TextBuffer, _wrap_width: f32| {
+                    let mut job = egui::text::LayoutJob::default();
+                    job.halign = align_h;
+                    job.wrap.max_width = wrap_limit_px;
+                    let fmt = egui::TextFormat {
+                        font_id: font_for_layouter.clone(),
+                        color: text_color,
+                        background: hl_color.unwrap_or(egui::Color32::TRANSPARENT),
+                        italics: faux_italic,
+                        underline: if underline {
+                            egui::Stroke::new((font_px * 0.065).max(1.0), text_color)
+                        } else {
+                            egui::Stroke::NONE
+                        },
+                        strikethrough: if strikethrough {
+                            egui::Stroke::new((font_px * 0.06).max(1.0), text_color)
+                        } else {
+                            egui::Stroke::NONE
+                        },
+                        line_height: Some(line_h_px),
+                        extra_letter_spacing: if faux_bold { 0.35 } else { 0.0 },
+                        ..Default::default()
+                    };
+                    job.append(buf.as_str(), 0.0, fmt);
+                    ui.fonts_mut(|f| f.layout_job(job))
+                };
+
+            let hidden_output = egui::Area::new(egui::Id::unique("lipi_inline_text_editor_hidden"))
+                .order(egui::Order::Background)
+                .fixed_pos(egui::pos2(-10000.0, -10000.0))
+                .constrain(false)
+                .show(ctx, |ui| {
+                    let vis = ui.visuals_mut();
+                    vis.text_cursor.stroke = egui::Stroke::NONE;
+                    vis.selection.bg_fill = egui::Color32::TRANSPARENT;
+                    vis.selection.stroke = egui::Stroke::NONE;
+                    let output = egui::TextEdit::multiline(&mut edit.draft_text)
+                        .id(editor_widget_id)
+                        .frame(egui::Frame::NONE)
+                        .background_color(egui::Color32::TRANSPARENT)
+                        .text_color(egui::Color32::TRANSPARENT)
+                        .font(font_id.clone())
+                        .align(align2)
+                        .desired_rows(row_count)
+                        .desired_width(inner_w_px)
+                        .min_size(egui::vec2(inner_w_px, min_h_px))
+                        .layouter(&mut hidden_layouter)
+                        .show(ui);
+                    if edit.focus_requested {
+                        output.response.request_focus();
+                        edit.focus_requested = false;
+                    }
+                    output
+                })
+                .inner;
+
+            let galley = hidden_output.galley;
+            let mut edit_state = hidden_output.state;
+            let cursor_range = edit_state.cursor.char_range();
+
+            // Exact box dimensions matching upright padding (left: 3+indent, right: 5, top: 2, bottom: 2).
+            let pad_left = 3.0 + indent_px.min(200.0);
+            let pad_right = 5.0;
+            let pad_top = 2.0;
+            let pad_bottom = 2.0;
+            let content_w = if user_resized_w {
+                inner_w_px
+            } else {
+                inner_w_px.max(galley.size().x)
+            };
+            let box_w_rot = (content_w + pad_left + pad_right).max(48.0);
+            let box_h_rot = (min_h_px.max(galley.size().y) + pad_top + pad_bottom).max(line_h_px + 4.0);
+            let size = egui::vec2(box_w_rot, box_h_rot);
+
+            // While actively rotating, keep center pinned cleanly to rotate_drag.center_screen.
+            let mut center = if let Some(rdrag) = edit.rotate_drag {
+                if primary_down && let Some(p) = ptr_pos {
+                    let cur_angle = (p - rdrag.center_screen).angle();
+                    edit.rotation_deg = compute_drag_rotation_deg(
+                        rdrag.orig_rotation_deg,
+                        rdrag.start_angle_rad,
+                        cur_angle,
+                        shift_down,
+                    );
+                }
+                rdrag.center_screen
+            } else {
+                screen_pos + egui::vec2(box_w_rot * 0.5 - 3.0, box_h_rot * 0.5 - 2.0)
+            };
+
+            // Handle active Move / Resize / Rotate drags FIRST so visuals use the updated transform.
+            let mut handled_interaction = false;
+            if let Some(_rdrag) = edit.rotate_drag {
+                if primary_down && let Some(p) = ptr_pos {
+                    let cur_angle = (p - center).angle();
+                    ctx.set_cursor_icon(egui::CursorIcon::None);
+                    let cursor_painter = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Tooltip,
+                        egui::Id::unique("lipi_text_rotate_cursor"),
+                    ));
+                    paint_rotate_cursor(&cursor_painter, p, cur_angle);
+                    handled_interaction = true;
+                } else {
+                    edit.rotate_drag = None;
+                    edit.focus_requested = true;
+                }
+            } else if let Some(mv) = edit.move_drag {
+                if primary_down && let Some(p) = ptr_pos {
+                    let d = (p - mv.start_pos) / zoom;
+                    edit.offset_pt = [mv.start_offset[0] + d.x, mv.start_offset[1] + d.y];
+                    center = screen_pos
+                        + egui::vec2(
+                            (edit.offset_pt[0] - mv.start_offset[0]) * zoom,
+                            (edit.offset_pt[1] - mv.start_offset[1]) * zoom,
+                        )
+                        + egui::vec2(box_w_rot * 0.5 - 3.0, box_h_rot * 0.5 - 2.0);
+                    ctx.set_cursor_icon(egui::CursorIcon::Grabbing);
+                    handled_interaction = true;
+                } else {
+                    edit.move_drag = None;
+                }
+            } else if let Some(drag) = edit.resize_drag {
+                if primary_down && let Some(p) = ptr_pos {
+                    let d_local = rotate_vec((p - drag.start_pos) / zoom, -edit.rotation_deg);
+                    match drag.edge {
+                        TextBoxResizeEdge::Right => {
+                            edit.box_width_pt = Some((drag.start_w_pt + d_local.x).max(40.0));
+                        }
+                        TextBoxResizeEdge::Bottom => {
+                            edit.box_height_pt = Some((drag.start_h_pt + d_local.y).max(16.0));
+                        }
+                        TextBoxResizeEdge::BottomRight => {
+                            edit.box_width_pt = Some((drag.start_w_pt + d_local.x).max(40.0));
+                            edit.box_height_pt = Some((drag.start_h_pt + d_local.y).max(16.0));
+                        }
+                    }
+                    ctx.set_cursor_icon(match drag.edge {
+                        TextBoxResizeEdge::Right => egui::CursorIcon::ResizeHorizontal,
+                        TextBoxResizeEdge::Bottom => egui::CursorIcon::ResizeVertical,
+                        TextBoxResizeEdge::BottomRight => egui::CursorIcon::ResizeNwSe,
+                    });
+                    handled_interaction = true;
+                } else {
+                    edit.resize_drag = None;
+                }
+            }
+
+            let rot_deg = edit.rotation_deg.rem_euclid(360.0);
+            let angle_rad = rot_deg.to_radians();
+            let xform = |local: egui::Vec2| -> egui::Pos2 { center + rotate_vec(local, rot_deg) };
+            let local_rect_pts = |r: egui::Rect| -> Vec<egui::Pos2> {
+                vec![
+                    xform(r.left_top().to_vec2()),
+                    xform(r.right_top().to_vec2()),
+                    xform(r.right_bottom().to_vec2()),
+                    xform(r.left_bottom().to_vec2()),
+                ]
+            };
+
+            let hw = size.x * 0.5;
+            let hh = size.y * 0.5;
+            let local_box = egui::Rect::from_center_size(egui::Pos2::ZERO, size);
+            let right_local = egui::Rect::from_center_size(
+                egui::pos2(hw, 0.0),
+                egui::vec2(7.0, 18.0),
+            );
+            let bottom_local = egui::Rect::from_center_size(
+                egui::pos2(0.0, hh),
+                egui::vec2(18.0, 7.0),
+            );
+            let corner_local = egui::Rect::from_center_size(
+                egui::pos2(hw, hh),
+                egui::vec2(9.0, 9.0),
+            );
+            let move_pill_local = egui::Rect::from_min_size(
+                egui::pos2(-hw, -hh - 20.0),
+                egui::vec2(58.0, 17.0),
+            );
+            let top_strip_local = egui::Rect::from_min_max(
+                egui::pos2(-hw, -hh - 4.0),
+                egui::pos2(hw, -hh + 4.0),
+            );
+            let badge_text = if edit.rotate_drag.is_some() {
+                if shift_down {
+                    format!("{rot_deg:.0}°  [Snap 15°]")
+                } else {
+                    format!("{rot_deg:.1}°  [Shift: Snap 15°]")
+                }
+            } else {
+                format!("{rot_deg:.1}°")
+            };
+            let rot_painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Foreground,
+                egui::Id::unique("lipi_inline_text_rotated"),
+            ));
+            let badge_galley = rot_painter.layout_no_wrap(
+                badge_text,
+                egui::FontId::proportional(10.0),
+                egui::Color32::WHITE,
+            );
+            let angle_pill_local = egui::Rect::from_min_size(
+                egui::pos2(move_pill_local.right() + 4.0, move_pill_local.top()),
+                egui::vec2((badge_galley.size().x + 12.0).max(46.0), 17.0),
+            );
+
+            // Handle hover & press in rotated local coordinates!
+            let galley_origin_local = egui::vec2(-hw + pad_left, -hh + pad_top);
+            let mut state_changed = false;
+            if !handled_interaction && !modal_open {
+                let local_ptr = ptr_pos.map(|p| rotate_vec(p - center, -rot_deg).to_pos2());
+                let hover_move = local_ptr.is_some_and(|lp| {
+                    move_pill_local.expand(3.0).contains(lp) || top_strip_local.contains(lp)
+                });
+                let hover_edge = local_ptr.and_then(|lp| {
+                    if corner_local.expand(5.0).contains(lp) {
+                        Some(TextBoxResizeEdge::BottomRight)
+                    } else if right_local.expand(5.0).contains(lp) {
+                        Some(TextBoxResizeEdge::Right)
+                    } else if bottom_local.expand(5.0).contains(lp) {
+                        Some(TextBoxResizeEdge::Bottom)
+                    } else {
+                        None
+                    }
+                });
+                let hover_body = local_ptr.is_some_and(|lp| local_box.contains(lp));
+                let hover_rotate_angle = if hover_move || hover_edge.is_some() || hover_body {
+                    None
+                } else {
+                    ptr_pos.and_then(|p| hit_corner_rotate_zone(p, center, size, rot_deg))
+                };
+
+                if hover_move {
+                    ctx.set_cursor_icon(egui::CursorIcon::Grab);
+                    if primary_pressed && let Some(p) = ptr_pos {
+                        edit.move_drag = Some(TextBoxMoveDrag {
+                            start_pos: p,
+                            start_offset: edit.offset_pt,
+                        });
+                    }
+                } else if let Some(edge) = hover_edge {
+                    ctx.set_cursor_icon(match edge {
+                        TextBoxResizeEdge::Right => egui::CursorIcon::ResizeHorizontal,
+                        TextBoxResizeEdge::Bottom => egui::CursorIcon::ResizeVertical,
+                        TextBoxResizeEdge::BottomRight => egui::CursorIcon::ResizeNwSe,
+                    });
+                    if primary_pressed && let Some(p) = ptr_pos {
+                        edit.resize_drag = Some(TextBoxResizeDrag {
+                            edge,
+                            start_pos: p,
+                            start_w_pt: size.x / zoom,
+                            start_h_pt: size.y / zoom,
+                        });
+                    }
+                } else if let Some(outward_angle) = hover_rotate_angle
+                    && let Some(p) = ptr_pos
+                {
+                    ctx.set_cursor_icon(egui::CursorIcon::None);
+                    let cursor_painter = ctx.layer_painter(egui::LayerId::new(
+                        egui::Order::Tooltip,
+                        egui::Id::unique("lipi_text_rotate_cursor"),
+                    ));
+                    paint_rotate_cursor(&cursor_painter, p, outward_angle);
+                    if primary_pressed {
+                        edit.rotate_drag = Some(TextBoxRotateDrag {
+                            center_screen: center,
+                            start_angle_rad: (p - center).angle(),
+                            orig_rotation_deg: edit.rotation_deg,
+                        });
+                    }
+                } else if hover_body {
+                    ctx.set_cursor_icon(egui::CursorIcon::Text);
+                    if primary_pressed && let Some(lp) = local_ptr {
+                        let gpos = lp.to_vec2() - galley_origin_local;
+                        let cc = galley.cursor_from_pos(gpos);
+                        edit.text_select_anchor = Some(cc);
+                        edit_state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::one(cc)));
+                        edit.focus_requested = true;
+                        state_changed = true;
+                    }
+                }
+
+                // Drag-to-select text inside the rotated box!
+                if primary_down
+                    && let (Some(anchor), Some(lp)) = (edit.text_select_anchor, local_ptr)
+                {
+                    let gpos = lp.to_vec2() - galley_origin_local;
+                    let cur = galley.cursor_from_pos(gpos);
+                    edit_state
+                        .cursor
+                        .set_char_range(Some(egui::text::CCursorRange::two(anchor, cur)));
+                    state_changed = true;
+                } else if !primary_down {
+                    edit.text_select_anchor = None;
+                }
+            }
+            if state_changed {
+                edit_state.store(ctx, editor_widget_id);
+            }
+
+            // Record exact rotated bounds so outside-click commit works accurately.
+            self.last_editor_screen_rect = Some(rotated_rect_aabb(center, size, rot_deg));
+            self.last_editor_rotated = Some((center, size, rot_deg));
+
+            // 1. Paper-filled rotated box + crisp blue border.
+            rot_painter.add(egui::Shape::convex_polygon(
+                rotated_rect_corners(center, size, rot_deg).to_vec(),
+                bg_color,
+                egui::Stroke::new(1.5, accent),
+            ));
+
+            // 2. Rotated selection highlight polygons.
+            if let Some(cr) = cursor_range
+                && cr.primary != cr.secondary
+            {
+                let sel_min = cr.primary.index.0.min(cr.secondary.index.0);
+                let sel_max = cr.primary.index.0.max(cr.secondary.index.0);
+                let sel_fill = egui::Color32::from_rgba_unmultiplied(52, 132, 232, 95);
+                let mut row_start = 0usize;
+                for placed in &galley.rows {
+                    let count = placed.row.char_count_excluding_newline().0
+                        + usize::from(placed.ends_with_newline);
+                    let row_end = row_start + count;
+                    let s0 = sel_min.max(row_start);
+                    let s1 = sel_max.min(row_end);
+                    if s1 > s0 {
+                        let x0 = placed
+                            .pos
+                            .x
+                            + placed
+                                .row
+                                .x_offset(egui::text::CharIndex(s0 - row_start));
+                        let x1 = placed
+                            .pos
+                            .x
+                            + placed
+                                .row
+                                .x_offset(egui::text::CharIndex(s1 - row_start));
+                        let r = egui::Rect::from_min_max(
+                            egui::pos2(
+                                galley_origin_local.x + x0.min(x1),
+                                galley_origin_local.y + placed.pos.y,
+                            ),
+                            egui::pos2(
+                                galley_origin_local.x + x0.max(x1).max(x0.min(x1) + 4.0),
+                                galley_origin_local.y + placed.pos.y + placed.row.size.y,
+                            ),
+                        );
+                        rot_painter.add(egui::Shape::convex_polygon(
+                            local_rect_pts(r),
+                            sel_fill,
+                            egui::Stroke::NONE,
+                        ));
+                    }
+                    row_start = row_end;
+                }
+            }
+
+            // 3. Rotated formatted text (with highlights, underline, strikethrough, alignment).
+            let text_draw_pos = xform(galley_origin_local);
+            if faux_bold {
+                let bold_pos = xform(galley_origin_local + egui::vec2(0.55 * zoom.max(0.8), 0.0));
+                rot_painter.add(
+                    egui::epaint::TextShape::new(bold_pos, Arc::clone(&galley), text_color)
+                        .with_angle(angle_rad),
+                );
+            }
+            rot_painter.add(
+                egui::epaint::TextShape::new(text_draw_pos, Arc::clone(&galley), text_color)
+                    .with_angle(angle_rad),
+            );
+
+            // 4. Blinking rotated caret when focused (and not mid-rotation drag).
+            if edit.rotate_drag.is_none()
+                && let Some(cr) = cursor_range
+                && cr.primary == cr.secondary
+            {
+                let t = ctx.input(|i| i.time);
+                let visible = (t * 2.0) as u64 % 2 == 0;
+                if visible {
+                    let c_rect = galley.pos_from_cursor(cr.primary);
+                    let top = xform(galley_origin_local + c_rect.left_top().to_vec2());
+                    let bot = xform(galley_origin_local + c_rect.left_bottom().to_vec2());
+                    rot_painter.line_segment([top, bot], egui::Stroke::new(1.5, text_color));
+                }
+                ctx.request_repaint_after(std::time::Duration::from_millis(500));
+            }
+
+            // 5. Rotated "⋮⋮ Move" pill & rotated degree badge attached above the rotated top edge.
+            rot_painter.add(egui::Shape::convex_polygon(
+                local_rect_pts(move_pill_local),
+                accent,
+                egui::Stroke::NONE,
+            ));
+            let move_galley = rot_painter.layout_no_wrap(
+                "⋮⋮ Move".to_string(),
+                egui::FontId::proportional(10.5),
+                egui::Color32::WHITE,
+            );
+            let move_txt_local = move_pill_local.center().to_vec2() - move_galley.size() * 0.5;
+            rot_painter.add(
+                egui::epaint::TextShape::new(
+                    xform(move_txt_local),
+                    move_galley,
+                    egui::Color32::WHITE,
+                )
+                .with_angle(angle_rad),
+            );
+
+            rot_painter.add(egui::Shape::convex_polygon(
+                local_rect_pts(angle_pill_local),
+                egui::Color32::from_rgba_unmultiplied(24, 32, 44, 225),
+                egui::Stroke::NONE,
+            ));
+            let badge_txt_local = angle_pill_local.center().to_vec2() - badge_galley.size() * 0.5;
+            rot_painter.add(
+                egui::epaint::TextShape::new(
+                    xform(badge_txt_local),
+                    badge_galley,
+                    egui::Color32::WHITE,
+                )
+                .with_angle(angle_rad),
+            );
+
+            // 6. Rotated resize handles on Right, Bottom, and BottomRight.
+            for hr in [right_local, bottom_local, corner_local] {
+                rot_painter.add(egui::Shape::convex_polygon(
+                    local_rect_pts(hr),
+                    egui::Color32::WHITE,
+                    egui::Stroke::new(1.5, accent),
+                ));
+            }
+
+            edit.just_opened = false;
+            return;
+        }
+
+        // Upright (0°) fast native TextEdit path.
+        self.last_editor_rotated = None;
         let area_resp = egui::Area::new(egui::Id::unique("lipi_inline_text_editor"))
             .order(egui::Order::Foreground)
             .fixed_pos(screen_pos - egui::vec2(3.0, 2.0))
@@ -8084,7 +8728,7 @@ impl LipiApp {
 
                 let frame_resp = egui::Frame::new()
                     .fill(bg_color)
-                    .stroke(egui::Stroke::new(1.5, egui::Color32::from_rgb(34, 118, 210)))
+                    .stroke(egui::Stroke::new(1.5, accent))
                     .corner_radius(egui::CornerRadius::same(2))
                     .inner_margin(egui::Margin {
                         left: (3.0 + indent_px.min(200.0)).round() as i8,
@@ -8128,6 +8772,7 @@ impl LipiApp {
 
                         let resp = ui.add(
                             egui::TextEdit::multiline(&mut edit.draft_text)
+                                .id(editor_widget_id)
                                 .frame(egui::Frame::NONE)
                                 .background_color(egui::Color32::TRANSPARENT)
                                 .font(font_id)
@@ -8148,7 +8793,7 @@ impl LipiApp {
                                 egui::Align2::CENTER_CENTER,
                                 "B",
                                 egui::FontId::proportional(9.0),
-                                egui::Color32::from_rgb(34, 118, 210),
+                                accent,
                             );
                         }
                     });
@@ -8163,7 +8808,6 @@ impl LipiApp {
             egui::Order::Foreground,
             egui::Id::unique("lipi_inline_text_handles"),
         ));
-        let accent = egui::Color32::from_rgb(34, 118, 210);
         let right_h = egui::Rect::from_center_size(
             egui::pos2(box_rect.right(), box_rect.center().y),
             egui::vec2(7.0, 18.0),
@@ -8203,26 +8847,13 @@ impl LipiApp {
             );
         }
 
-        // Handle live drag move AND resize without stealing focus from the text box.
-        let (ptr_pos, primary_pressed, primary_down) = ctx.input(|i| {
-            (
-                i.pointer.interact_pos().or_else(|| i.pointer.hover_pos()),
-                i.pointer.primary_pressed(),
-                i.pointer.primary_down(),
-            )
-        });
-        let hover_move = if self.text_picking_color.is_some()
-            || self.text_color_modal.is_some()
-            || self.print_modal.is_some()
-        {
+        // Handle live drag move, resize, AND corner rotation without stealing focus from the text box.
+        let hover_move = if modal_open {
             false
         } else {
             ptr_pos.is_some_and(|p| move_pill.expand(2.0).contains(p) || top_drag_strip.contains(p))
         };
-        let hover_edge = if self.text_picking_color.is_some()
-            || self.text_color_modal.is_some()
-            || self.print_modal.is_some()
-        {
+        let hover_edge = if modal_open {
             None
         } else {
             ptr_pos.and_then(|p| {
@@ -8235,6 +8866,13 @@ impl LipiApp {
                 } else {
                     None
                 }
+            })
+        };
+        let hover_rotate_angle = if modal_open || hover_move || hover_edge.is_some() {
+            None
+        } else {
+            ptr_pos.and_then(|p| {
+                hit_corner_rotate_zone(p, box_rect.center(), box_rect.size(), 0.0)
             })
         };
 
@@ -8289,6 +8927,22 @@ impl LipiApp {
                     start_pos: p,
                     start_w_pt: box_rect.width() / zoom,
                     start_h_pt: box_rect.height() / zoom,
+                });
+            }
+        } else if let Some(outward_angle) = hover_rotate_angle
+            && let Some(p) = ptr_pos
+        {
+            ctx.set_cursor_icon(egui::CursorIcon::None);
+            let cursor_painter = ctx.layer_painter(egui::LayerId::new(
+                egui::Order::Tooltip,
+                egui::Id::unique("lipi_text_rotate_cursor"),
+            ));
+            paint_rotate_cursor(&cursor_painter, p, outward_angle);
+            if primary_pressed {
+                edit.rotate_drag = Some(TextBoxRotateDrag {
+                    center_screen: box_rect.center(),
+                    start_angle_rad: (p - box_rect.center()).angle(),
+                    orig_rotation_deg: edit.rotation_deg,
                 });
             }
         }
@@ -8621,55 +9275,130 @@ impl LipiApp {
     }
 
     fn start_update_check(&mut self, ctx: &egui::Context, is_startup: bool) {
-        if self.update_check_rx.is_some() {
+        if self.update_check_rx.is_some() || self.update_download_rx.is_some() {
             return;
         }
         self.update_check_is_startup = is_startup;
         self.update_check_result = None;
+        self.update_download_error = None;
         self.update_check_rx = Some(spawn_update_check(ctx.clone()));
     }
 
-    fn poll_update_check(&mut self) {
-        let Some(rx) = self.update_check_rx.as_ref() else {
+    fn start_update_download(&mut self, ctx: &egui::Context, info: UpdateInfo) {
+        if self.update_download_rx.is_some() {
             return;
-        };
-        let Ok(result) = rx.try_recv() else {
-            return;
-        };
-        let is_startup = self.update_check_is_startup;
-        self.update_check_rx = None;
-        self.update_check_is_startup = false;
+        }
+        self.update_download_error = None;
+        self.update_downloading_version = Some(info.version.clone());
+        self.set_status(
+            format!("Downloading Lipi PDF Editor v{} update...", info.version),
+            false,
+        );
+        self.update_download_rx = Some(spawn_update_download(ctx.clone(), info));
+    }
 
-        match &result {
-            UpdateCheckResult::UpdateAvailable(info) => {
-                self.set_status(
-                    format!("Update available: v{} (open Help to download)", info.version),
-                    false,
-                );
-                if is_startup {
+    fn apply_or_warn_for_update(
+        &mut self,
+        ctx: &egui::Context,
+        info: UpdateInfo,
+        installer_path: PathBuf,
+    ) {
+        let dirty = self.dirty_tabs_info();
+        if dirty.is_empty() {
+            match launch_silent_update_and_relaunch(&installer_path) {
+                Ok(()) => {
+                    self.pending_ready_update = None;
+                    self.allow_app_close = true;
+                    ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                }
+                Err(err) => {
+                    self.pending_ready_update = Some((info, installer_path));
+                    self.update_download_error = Some(err.clone());
+                    self.set_status(err, true);
                     self.show_about_modal = true;
                 }
             }
-            UpdateCheckResult::UpToDate { current_version, .. } => {
-                if !is_startup {
-                    self.set_status(
-                        format!("Lipi PDF Editor v{current_version} is up to date"),
-                        false,
-                    );
+        } else {
+            self.pending_ready_update = Some((info.clone(), installer_path.clone()));
+            self.pending_close_confirm = Some(CloseConfirmState::UpdateApp {
+                info,
+                installer_path,
+                dirty_files: dirty,
+            });
+        }
+    }
+
+    fn poll_update_check(&mut self, ctx: &egui::Context) {
+        // 1. Poll update metadata check.
+        let check_outcome = self
+            .update_check_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(result) = check_outcome {
+            let is_startup = self.update_check_is_startup;
+            self.update_check_rx = None;
+            self.update_check_is_startup = false;
+
+            match &result {
+                UpdateCheckResult::UpdateAvailable(info) => {
+                    if info.installer_url.is_some() {
+                        // Seamlessly start downloading the installer right away with zero prompts.
+                        self.start_update_download(ctx, info.clone());
+                    } else {
+                        self.set_status(
+                            format!("Update v{} found (no installer asset attached)", info.version),
+                            false,
+                        );
+                        if is_startup {
+                            self.show_about_modal = true;
+                        }
+                    }
+                }
+                UpdateCheckResult::UpToDate { current_version, .. } => {
+                    if !is_startup {
+                        self.set_status(
+                            format!("Lipi PDF Editor v{current_version} is up to date"),
+                            false,
+                        );
+                    }
+                }
+                UpdateCheckResult::NoReleasesYet => {
+                    if !is_startup {
+                        self.set_status("No published releases found on GitHub yet", false);
+                    }
+                }
+                UpdateCheckResult::Error(err) => {
+                    if !is_startup {
+                        self.set_status(err.clone(), true);
+                    }
                 }
             }
-            UpdateCheckResult::NoReleasesYet => {
-                if !is_startup {
-                    self.set_status("No published releases found on GitHub yet", false);
+            self.update_check_result = Some(result);
+        }
+
+        // 2. Poll silent background installer download.
+        let dl_outcome = self
+            .update_download_rx
+            .as_ref()
+            .and_then(|rx| rx.try_recv().ok());
+        if let Some(dl_res) = dl_outcome {
+            self.update_download_rx = None;
+            self.update_downloading_version = None;
+            match dl_res {
+                UpdateDownloadResult::Ready {
+                    info,
+                    installer_path,
+                } => {
+                    self.apply_or_warn_for_update(ctx, info, installer_path);
                 }
-            }
-            UpdateCheckResult::Error(err) => {
-                if !is_startup {
-                    self.set_status(err.clone(), true);
+                UpdateDownloadResult::Error { info, message } => {
+                    let err = format!("Auto-update v{} failed: {message}", info.version);
+                    self.update_download_error = Some(err.clone());
+                    self.set_status(err, true);
+                    self.show_about_modal = true;
                 }
             }
         }
-        self.update_check_result = Some(result);
     }
 
     fn show_about_modal(&mut self, ctx: &egui::Context) {
@@ -8678,8 +9407,13 @@ impl LipiApp {
         }
         let mut open = self.show_about_modal;
         let mut trigger_check = false;
+        let mut trigger_download: Option<UpdateInfo> = None;
+        let mut trigger_install_ready: Option<(UpdateInfo, PathBuf)> = None;
         let mut close_clicked = false;
         let checking = self.update_check_rx.is_some();
+        let downloading_ver = self.update_downloading_version.clone();
+        let ready_update = self.pending_ready_update.clone();
+        let download_err = self.update_download_error.clone();
 
         egui::Window::new("About Lipi PDF Editor")
             .id(egui::Id::unique("lipi_about_modal"))
@@ -8736,7 +9470,10 @@ impl LipiApp {
 
                 ui.horizontal(|ui| {
                     if ui
-                        .add_enabled(!checking, egui::Button::new("Check for Updates"))
+                        .add_enabled(
+                            !checking && downloading_ver.is_none(),
+                            egui::Button::new("Check for Updates"),
+                        )
                         .clicked()
                     {
                         trigger_check = true;
@@ -8744,6 +9481,9 @@ impl LipiApp {
                     if checking {
                         ui.spinner();
                         ui.weak("Checking GitHub...");
+                    } else if let Some(ver) = &downloading_ver {
+                        ui.spinner();
+                        ui.weak(format!("Downloading v{ver} & preparing restart..."));
                     }
                 });
 
@@ -8751,7 +9491,7 @@ impl LipiApp {
                 if ui
                     .checkbox(&mut startup_opt, "Check for updates at startup")
                     .on_hover_text(
-                        "When enabled, checks GitHub Releases automatically each time Lipi PDF Editor starts",
+                        "When enabled, checks GitHub Releases automatically each time Lipi PDF Editor starts and installs updates seamlessly",
                     )
                     .changed()
                 {
@@ -8759,7 +9499,44 @@ impl LipiApp {
                     save_check_updates_at_startup(startup_opt);
                 }
 
-                if let Some(res) = &self.update_check_result {
+                if let Some((info, path)) = &ready_update {
+                    ui.add_space(4.0);
+                    egui::Frame::new()
+                        .fill(if self.is_dark_mode {
+                            egui::Color32::from_rgb(38, 56, 42)
+                        } else {
+                            egui::Color32::from_rgb(232, 248, 236)
+                        })
+                        .corner_radius(egui::CornerRadius::same(4))
+                        .inner_margin(egui::Margin::same(8))
+                        .show(ui, |ui| {
+                            ui.strong(format!(
+                                "Update v{} is downloaded and ready to install.",
+                                info.version
+                            ));
+                            ui.add_space(4.0);
+                            ui.horizontal(|ui| {
+                                if ui
+                                    .add(
+                                        egui::Button::new(
+                                            egui::RichText::new(format!(
+                                                "Install v{} & Restart",
+                                                info.version
+                                            ))
+                                            .color(egui::Color32::WHITE),
+                                        )
+                                        .fill(egui::Color32::from_rgb(34, 138, 72)),
+                                    )
+                                    .clicked()
+                                {
+                                    trigger_install_ready = Some((info.clone(), path.clone()));
+                                }
+                                if ui.link("View Release").clicked() {
+                                    open_url_in_browser(&info.release_url);
+                                }
+                            });
+                        });
+                } else if let Some(res) = &self.update_check_result {
                     ui.add_space(4.0);
                     match res {
                         UpdateCheckResult::UpdateAvailable(info) => {
@@ -8778,25 +9555,23 @@ impl LipiApp {
                                     ));
                                     ui.add_space(4.0);
                                     ui.horizontal(|ui| {
-                                        if let Some(dl_url) = &info.installer_url {
-                                            let label = info
-                                                .installer_name
-                                                .as_deref()
-                                                .map(|n| format!("Download {n}"))
-                                                .unwrap_or_else(|| {
-                                                    "Download Installer".to_string()
-                                                });
+                                        if info.installer_url.is_some()
+                                            && downloading_ver.is_none()
+                                        {
                                             if ui
                                                 .add(
                                                     egui::Button::new(
-                                                        egui::RichText::new(label)
-                                                            .color(egui::Color32::WHITE),
+                                                        egui::RichText::new(format!(
+                                                            "Download & Install v{}",
+                                                            info.version
+                                                        ))
+                                                        .color(egui::Color32::WHITE),
                                                     )
                                                     .fill(egui::Color32::from_rgb(34, 138, 72)),
                                                 )
                                                 .clicked()
                                             {
-                                                open_url_in_browser(dl_url);
+                                                trigger_download = Some(info.clone());
                                             }
                                         }
                                         if ui.link("View Release").clicked() {
@@ -8832,6 +9607,11 @@ impl LipiApp {
                     }
                 }
 
+                if let Some(err) = &download_err {
+                    ui.add_space(4.0);
+                    ui.colored_label(egui::Color32::from_rgb(205, 70, 55), err);
+                }
+
                 ui.add_space(8.0);
                 ui.separator();
                 ui.add_space(6.0);
@@ -8857,6 +9637,13 @@ impl LipiApp {
 
         if trigger_check {
             self.start_update_check(ctx, false);
+        }
+        if let Some(info) = trigger_download {
+            self.start_update_download(ctx, info);
+        }
+        if let Some((info, path)) = trigger_install_ready {
+            self.show_about_modal = false;
+            self.apply_or_warn_for_update(ctx, info, path);
         }
         if close_clicked || !open {
             self.show_about_modal = false;
@@ -9344,6 +10131,203 @@ impl LipiApp {
         }
     }
 
+    fn unlock_active_pdf_permanently(&mut self) {
+        let Some(tab_id) = self.active_tab_id else {
+            return;
+        };
+        let Some(doc) = self.doc.as_ref() else {
+            return;
+        };
+        let out_path = if let Some(src_path) = doc.path() {
+            PdfDoc::unlocked_copy_path(src_path)
+        } else {
+            let default_name = PdfDoc::unlocked_copy_path(Path::new(&doc.file_name()))
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+                .unwrap_or_else(|| "document-unlocked.pdf".to_string());
+            let Some(chosen) = rfd::FileDialog::new()
+                .set_title("Save Unlocked PDF Copy")
+                .add_filter("PDF", &["pdf"])
+                .set_file_name(&default_name)
+                .save_file()
+            else {
+                return;
+            };
+            chosen
+        };
+
+        if let Err(err) = doc.save_unlocked_copy(&out_path, self.bake_verified_sigs_on_save) {
+            self.set_status(format!("Failed to unlock PDF: {err}"), true);
+            return;
+        }
+        let out_name = out_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| out_path.display().to_string());
+
+        // Close the currently open locked tab WITHOUT any unsaved-changes prompt because the
+        // unlocked copy has already been saved cleanly to disk, then open that copy immediately.
+        self.force_close_tab(tab_id);
+        self.load_from_path(&out_path);
+        self.set_status(
+            format!("Unlocked permanently and opened '{out_name}'"),
+            false,
+        );
+    }
+
+    fn show_unlock_confirm_modal(&mut self, ctx: &egui::Context) {
+        if !self.show_unlock_confirm {
+            return;
+        }
+        let Some(doc) = self.doc.as_ref() else {
+            self.show_unlock_confirm = false;
+            return;
+        };
+        let src_name = doc.file_name();
+        let target_name = doc
+            .path()
+            .map(|p| PdfDoc::unlocked_copy_path(p))
+            .unwrap_or_else(|| PdfDoc::unlocked_copy_path(Path::new(&src_name)))
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| "document-unlocked.pdf".to_string());
+
+        let dark = self.is_dark_mode;
+        let (backdrop_alpha, bg_fill, border_col, title_col, body_col, warn_bg, warn_border) =
+            if dark {
+                (
+                    130u8,
+                    egui::Color32::from_rgb(44, 44, 46),
+                    egui::Color32::from_rgb(82, 82, 86),
+                    egui::Color32::from_rgb(248, 208, 102),
+                    egui::Color32::from_rgb(230, 232, 236),
+                    egui::Color32::from_rgb(56, 48, 30),
+                    egui::Color32::from_rgb(138, 102, 32),
+                )
+            } else {
+                (
+                    75u8,
+                    egui::Color32::from_rgb(250, 250, 252),
+                    egui::Color32::from_rgb(205, 210, 218),
+                    egui::Color32::from_rgb(160, 92, 0),
+                    egui::Color32::from_rgb(38, 42, 50),
+                    egui::Color32::from_rgb(255, 246, 224),
+                    egui::Color32::from_rgb(222, 174, 78),
+                )
+            };
+
+        let backdrop = ctx.layer_painter(egui::LayerId::new(
+            egui::Order::Middle,
+            egui::Id::unique("lipi_unlock_confirm_backdrop"),
+        ));
+        backdrop.rect_filled(
+            ctx.content_rect(),
+            egui::CornerRadius::ZERO,
+            egui::Color32::from_black_alpha(backdrop_alpha),
+        );
+
+        let mut confirm = false;
+        let mut cancel = ctx.input(|i| i.key_pressed(egui::Key::Escape));
+
+        egui::Area::new(egui::Id::unique("lipi_unlock_confirm_modal"))
+            .order(egui::Order::Foreground)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                egui::Frame::new()
+                    .fill(bg_fill)
+                    .stroke(egui::Stroke::new(1.0, border_col))
+                    .corner_radius(egui::CornerRadius::same(10))
+                    .shadow(egui::epaint::Shadow {
+                        offset: [0, 8],
+                        blur: 24,
+                        spread: 2,
+                        color: egui::Color32::from_black_alpha(if dark { 120 } else { 50 }),
+                    })
+                    .inner_margin(egui::Margin::symmetric(20, 16))
+                    .show(ui, |ui| {
+                        ui.set_width(430.0);
+                        ui.horizontal(|ui| {
+                            let (irec, _) =
+                                ui.allocate_exact_size(egui::vec2(20.0, 20.0), egui::Sense::hover());
+                            crate::icons::paint_icon(
+                                ui.painter(),
+                                irec,
+                                IconKind::Unlock,
+                                title_col,
+                                dark,
+                            );
+                            ui.label(
+                                egui::RichText::new("Unlock PDF Permanently?")
+                                    .size(17.0)
+                                    .strong()
+                                    .color(title_col),
+                            );
+                        });
+                        ui.add_space(10.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(format!(
+                                    "Password protection will be permanently removed from \u{201C}{src_name}\u{201D}. Anyone with the saved copy will be able to open it without a password."
+                                ))
+                                .size(13.0)
+                                .color(body_col),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(10.0);
+                        egui::Frame::new()
+                            .fill(warn_bg)
+                            .stroke(egui::Stroke::new(1.0, warn_border))
+                            .corner_radius(egui::CornerRadius::same(6))
+                            .inner_margin(egui::Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_width(ui.available_width());
+                                ui.label(
+                                    egui::RichText::new(format!(
+                                        "Saved copy:  {target_name}"
+                                    ))
+                                    .size(12.5)
+                                    .strong()
+                                    .color(body_col),
+                                );
+                                ui.label(
+                                    egui::RichText::new(
+                                        "This locked tab will close without a warning and the unlocked copy will open immediately. Your original locked file stays untouched.",
+                                    )
+                                    .size(11.5)
+                                    .color(body_col),
+                                );
+                            });
+                        ui.add_space(16.0);
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 8.0;
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        egui::RichText::new("Yes, Unlock Permanently")
+                                            .color(egui::Color32::WHITE),
+                                    )
+                                    .fill(egui::Color32::from_rgb(196, 118, 12)),
+                                )
+                                .clicked()
+                            {
+                                confirm = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                cancel = true;
+                            }
+                        });
+                    });
+            });
+
+        if confirm {
+            self.show_unlock_confirm = false;
+            self.unlock_active_pdf_permanently();
+        } else if cancel {
+            self.show_unlock_confirm = false;
+        }
+    }
+
     fn show_close_confirm_modal(&mut self, ctx: &egui::Context) {
         let Some(state) = self.pending_close_confirm.take() else {
             return;
@@ -9452,6 +10436,31 @@ impl LipiApp {
                         ),
                         dirty_files.iter().map(|(_, n)| n.clone()).collect(),
                         "Save All",
+                    )
+                }
+            }
+            CloseConfirmState::UpdateApp {
+                info, dirty_files, ..
+            } => {
+                if dirty_files.len() == 1 {
+                    let name = &dirty_files[0].1;
+                    (
+                        format!(
+                            "Update v{} is ready to install and needs to restart Lipi PDF Editor. Save changes to \u{201C}{name}\u{201D} before updating?",
+                            info.version
+                        ),
+                        Vec::new(),
+                        "Save & Update",
+                    )
+                } else {
+                    (
+                        format!(
+                            "Update v{} is ready to install and needs to restart Lipi PDF Editor. Save changes to these {} documents before updating?",
+                            info.version,
+                            dirty_files.len()
+                        ),
+                        dirty_files.iter().map(|(_, n)| n.clone()).collect(),
+                        "Save All & Update",
                     )
                 }
             }
@@ -9618,7 +10627,21 @@ impl LipiApp {
                 self.pending_close_confirm = Some(state);
             }
             ModalAction::Cancel => {
-                // Close modal and leave all documents untouched.
+                if let CloseConfirmState::UpdateApp {
+                    info,
+                    installer_path,
+                    ..
+                } = state
+                {
+                    self.pending_ready_update = Some((info.clone(), installer_path));
+                    self.set_status(
+                        format!(
+                            "Update v{} postponed — open Help > About to install anytime",
+                            info.version
+                        ),
+                        false,
+                    );
+                }
             }
             ModalAction::DontSave => match state {
                 CloseConfirmState::SingleTab { tab_id, .. } => {
@@ -9628,6 +10651,23 @@ impl LipiApp {
                     self.allow_app_close = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
+                CloseConfirmState::UpdateApp {
+                    info,
+                    installer_path,
+                    ..
+                } => match launch_silent_update_and_relaunch(&installer_path) {
+                    Ok(()) => {
+                        self.pending_ready_update = None;
+                        self.allow_app_close = true;
+                        ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                    Err(err) => {
+                        self.pending_ready_update = Some((info, installer_path));
+                        self.update_download_error = Some(err.clone());
+                        self.set_status(err, true);
+                        self.show_about_modal = true;
+                    }
+                },
             },
             ModalAction::Save => match state {
                 CloseConfirmState::SingleTab { tab_id, .. } => {
@@ -9654,6 +10694,41 @@ impl LipiApp {
                     if all_saved {
                         self.allow_app_close = true;
                         ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                    }
+                }
+                CloseConfirmState::UpdateApp {
+                    info,
+                    installer_path,
+                    dirty_files,
+                } => {
+                    let mut all_saved = true;
+                    for (tab_id, _) in dirty_files {
+                        if self.tab_summary(tab_id).is_none() {
+                            continue;
+                        }
+                        self.switch_to_tab(tab_id);
+                        self.save_current_or_as();
+                        if self.doc.as_ref().is_some_and(PdfDoc::is_dirty) {
+                            all_saved = false;
+                            break;
+                        }
+                    }
+                    if all_saved {
+                        match launch_silent_update_and_relaunch(&installer_path) {
+                            Ok(()) => {
+                                self.pending_ready_update = None;
+                                self.allow_app_close = true;
+                                ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+                            }
+                            Err(err) => {
+                                self.pending_ready_update = Some((info, installer_path));
+                                self.update_download_error = Some(err.clone());
+                                self.set_status(err, true);
+                                self.show_about_modal = true;
+                            }
+                        }
+                    } else {
+                        self.pending_ready_update = Some((info, installer_path));
                     }
                 }
             },
@@ -10886,12 +11961,12 @@ fn paint_rotated_image(
     painter.add(egui::Shape::mesh(mesh));
 }
 
-/// Draw a Photoshop-style curved double-headed rotation cursor at `cursor`,
-/// bulging outward along `outward_angle_rad` with crisp white halo + black fill.
+/// Draw a thin, crisp Photoshop-style curved double-headed rotation cursor at `cursor`,
+/// bulging outward along `outward_angle_rad` with a delicate white halo and filled arrowheads.
 fn paint_rotate_cursor(painter: &egui::Painter, cursor: egui::Pos2, outward_angle_rad: f32) {
-    let radius = 9.0_f32;
-    let half_arc = 0.78_f32; // ~45° each side (~90° total arc)
-    let segments = 12usize;
+    let radius = 8.5_f32;
+    let half_arc = 0.70_f32; // ~80° total curved arc like Photoshop Free Transform
+    let segments = 16usize;
 
     let outward = egui::vec2(outward_angle_rad.cos(), outward_angle_rad.sin());
     let arc_center = cursor - outward * radius;
@@ -10903,39 +11978,68 @@ fn paint_rotate_cursor(painter: &egui::Painter, cursor: egui::Pos2, outward_angl
         pts.push(arc_center + egui::vec2(a.cos(), a.sin()) * radius);
     }
 
-    let make_chevron = |angle: f32, dir_sign: f32| -> Vec<egui::Pos2> {
-        let tip_base = arc_center + egui::vec2(angle.cos(), angle.sin()) * radius;
+    // Small sharp filled triangular arrowhead aligned to the tangent at each end of the arc.
+    let make_arrowhead = |angle: f32, dir_sign: f32| -> Vec<egui::Pos2> {
+        let base = arc_center + egui::vec2(angle.cos(), angle.sin()) * radius;
         let tangent = egui::vec2(-angle.sin(), angle.cos()) * dir_sign;
         let normal = egui::vec2(angle.cos(), angle.sin());
-        let tip = tip_base + tangent * 2.2;
-        let w1 = tip_base - tangent * 3.0 + normal * 3.8;
-        let w2 = tip_base - tangent * 3.0 - normal * 3.8;
+        let tip = base + tangent * 3.8;
+        let w1 = base - tangent * 1.1 + normal * 2.55;
+        let w2 = base - tangent * 1.1 - normal * 2.55;
         vec![w1, tip, w2]
     };
 
-    let chev_start = make_chevron(outward_angle_rad - half_arc, -1.0);
-    let chev_end = make_chevron(outward_angle_rad + half_arc, 1.0);
+    let head_start = make_arrowhead(outward_angle_rad - half_arc, -1.0);
+    let head_end = make_arrowhead(outward_angle_rad + half_arc, 1.0);
 
-    let shadow_off = egui::vec2(0.8, 1.0);
-    let shadow_stroke = egui::Stroke::new(4.4, egui::Color32::from_black_alpha(70));
-    let halo_stroke = egui::Stroke::new(4.6, egui::Color32::WHITE);
-    let body_stroke = egui::Stroke::new(2.2, egui::Color32::BLACK);
+    let shadow_off = egui::vec2(0.7, 0.9);
+    let shadow_stroke = egui::Stroke::new(2.8, egui::Color32::from_black_alpha(42));
+    let halo_stroke = egui::Stroke::new(2.6, egui::Color32::WHITE);
+    let body_stroke = egui::Stroke::new(1.25, egui::Color32::BLACK);
+    let head_halo = egui::Stroke::new(1.0, egui::Color32::WHITE);
 
     let shift_pts = |v: &[egui::Pos2], off: egui::Vec2| -> Vec<egui::Pos2> {
         v.iter().map(|p| *p + off).collect()
     };
 
+    // Subtle drop shadow
     painter.add(egui::Shape::line(shift_pts(&pts, shadow_off), shadow_stroke));
-    painter.add(egui::Shape::line(shift_pts(&chev_start, shadow_off), shadow_stroke));
-    painter.add(egui::Shape::line(shift_pts(&chev_end, shadow_off), shadow_stroke));
+    painter.add(egui::Shape::convex_polygon(
+        shift_pts(&head_start, shadow_off),
+        egui::Color32::from_black_alpha(42),
+        egui::Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        shift_pts(&head_end, shadow_off),
+        egui::Color32::from_black_alpha(42),
+        egui::Stroke::NONE,
+    ));
 
+    // Thin white outer outline so it stays crisp over dark PDFs and white pages alike
     painter.add(egui::Shape::line(pts.clone(), halo_stroke));
-    painter.add(egui::Shape::line(chev_start.clone(), halo_stroke));
-    painter.add(egui::Shape::line(chev_end.clone(), halo_stroke));
+    painter.add(egui::Shape::convex_polygon(
+        head_start.clone(),
+        egui::Color32::WHITE,
+        head_halo,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        head_end.clone(),
+        egui::Color32::WHITE,
+        head_halo,
+    ));
 
+    // Crisp thin black curve + sharp filled triangular arrowheads
     painter.add(egui::Shape::line(pts, body_stroke));
-    painter.add(egui::Shape::line(chev_start, body_stroke));
-    painter.add(egui::Shape::line(chev_end, body_stroke));
+    painter.add(egui::Shape::convex_polygon(
+        head_start,
+        egui::Color32::BLACK,
+        egui::Stroke::NONE,
+    ));
+    painter.add(egui::Shape::convex_polygon(
+        head_end,
+        egui::Color32::BLACK,
+        egui::Stroke::NONE,
+    ));
 }
 
 fn delete_button_center(center: egui::Pos2, size: egui::Vec2, rotation_deg: f32) -> egui::Pos2 {
@@ -12104,6 +13208,7 @@ fn paint_formatted_text_block(
     loaded_italic: bool,
     min_block_w_pt: f32,
     wrap_width_pt: Option<f32>,
+    rotation_deg: f32,
     zoom: f32,
     alpha_mul: f32,
 ) {
@@ -12154,6 +13259,18 @@ fn paint_formatted_text_block(
     }
 
     let block_w_px = (min_block_w_pt * zoom).max(max_w_px);
+    let block_h_px = (galleys.len().max(1) as f32 * line_h_px).max(font_px * 1.15);
+    let rotated = rotation_deg.abs() > 1e-3;
+    let angle_rad = rotation_deg.to_radians();
+    let center = top_left + egui::vec2(block_w_px * 0.5, block_h_px * 0.5);
+    let xform = |p: egui::Pos2| -> egui::Pos2 {
+        if rotated {
+            center + rotate_vec(p - center, rotation_deg)
+        } else {
+            p
+        }
+    };
+
     for (i, galley) in galleys.into_iter().enumerate() {
         let lw = galley.size().x;
         let lh = galley.size().y.max(font_px);
@@ -12167,25 +13284,41 @@ fn paint_formatted_text_block(
                 egui::pos2(pos.x - 1.5 * zoom, pos.y),
                 egui::vec2(lw + 3.0 * zoom, font_px * 1.15),
             );
-            painter.rect_filled(rect, egui::CornerRadius::ZERO, hl_col);
+            if rotated {
+                let pts = vec![
+                    xform(rect.left_top()),
+                    xform(rect.right_top()),
+                    xform(rect.right_bottom()),
+                    xform(rect.left_bottom()),
+                ];
+                painter.add(egui::Shape::convex_polygon(pts, hl_col, egui::Stroke::NONE));
+            } else {
+                painter.rect_filled(rect, egui::CornerRadius::ZERO, hl_col);
+            }
         }
 
+        let draw_pos = xform(pos);
         if faux_bold {
-            painter.galley(pos + egui::vec2(0.55 * zoom.max(0.8), 0.0), Arc::clone(&galley), color);
+            let bold_pos = xform(pos + egui::vec2(0.55 * zoom.max(0.8), 0.0));
+            let shape = egui::epaint::TextShape::new(bold_pos, Arc::clone(&galley), color)
+                .with_angle(if rotated { angle_rad } else { 0.0 });
+            painter.add(shape);
         }
-        painter.galley(pos, galley, color);
+        let shape = egui::epaint::TextShape::new(draw_pos, galley, color)
+            .with_angle(if rotated { angle_rad } else { 0.0 });
+        painter.add(shape);
 
         if style.underline && lw > 0.5 {
             let y = pos.y + (font_px * 0.96).min(lh);
             painter.line_segment(
-                [egui::pos2(pos.x, y), egui::pos2(pos.x + lw, y)],
+                [xform(egui::pos2(pos.x, y)), xform(egui::pos2(pos.x + lw, y))],
                 egui::Stroke::new((font_px * 0.062).max(0.9), color),
             );
         }
         if style.strikethrough && lw > 0.5 {
             let y = pos.y + font_px * 0.54;
             painter.line_segment(
-                [egui::pos2(pos.x, y), egui::pos2(pos.x + lw, y)],
+                [xform(egui::pos2(pos.x, y)), xform(egui::pos2(pos.x + lw, y))],
                 egui::Stroke::new((font_px * 0.058).max(0.9), color),
             );
         }
@@ -12213,16 +13346,54 @@ fn sample_paper_bg_rgb(
     Some([c[0], c[1], c[2]])
 }
 
+fn point_in_rotated_editor_or_controls(
+    pos: egui::Pos2,
+    center: egui::Pos2,
+    size: egui::Vec2,
+    rotation_deg: f32,
+) -> bool {
+    let local = rotate_vec(pos - center, -rotation_deg).to_pos2();
+    let hw = size.x * 0.5;
+    let hh = size.y * 0.5;
+    let inflated_box = egui::Rect::from_min_max(
+        egui::pos2(-hw - 14.0, -hh - 28.0),
+        egui::pos2(hw + 14.0, hh + 14.0),
+    );
+    inflated_box.contains(local)
+        || hit_corner_rotate_zone(pos, center, size, rotation_deg).is_some()
+}
+
+fn paint_rotated_rect_outline(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    rotation_deg: f32,
+    stroke: egui::Stroke,
+) {
+    if rotation_deg.abs() < 1e-3 {
+        painter.rect_stroke(
+            rect,
+            egui::CornerRadius::same(2),
+            stroke,
+            egui::StrokeKind::Outside,
+        );
+    } else {
+        let corners = rotated_rect_corners(rect.center(), rect.size(), rotation_deg);
+        painter.add(egui::Shape::closed_line(corners.to_vec(), stroke));
+    }
+}
+
 enum LipiTextHit {
     AddedNote {
         page_uid: u64,
         note_idx: usize,
         note: TextAnnotation,
         rect: egui::Rect,
+        rotation_deg: f32,
     },
     EditedRun {
         edited: EditedTextRun,
         rect: egui::Rect,
+        rotation_deg: f32,
     },
 }
 
@@ -12230,6 +13401,14 @@ impl LipiTextHit {
     fn rect(&self) -> egui::Rect {
         match self {
             Self::AddedNote { rect, .. } | Self::EditedRun { rect, .. } => *rect,
+        }
+    }
+
+    fn rotation_deg(&self) -> f32 {
+        match self {
+            Self::AddedNote { rotation_deg, .. } | Self::EditedRun { rotation_deg, .. } => {
+                *rotation_deg
+            }
         }
     }
 }
@@ -12414,22 +13593,24 @@ fn find_lipi_text_hit(page_anns: &[Annotation], pt: egui::Pos2) -> Option<LipiTe
         match ann {
             Annotation::Text(t) => {
                 let rect = added_text_hit_rect(t);
-                if rect.contains(pt) {
+                if point_in_rotated_rect(pt, rect_to_array(rect), t.rotation_deg) {
                     best = Some(LipiTextHit::AddedNote {
                         page_uid: t.page_uid,
                         note_idx,
                         note: t.clone(),
                         rect,
+                        rotation_deg: t.rotation_deg,
                     });
                 }
                 note_idx += 1;
             }
             Annotation::EditedText(e) => {
                 let rect = edited_text_hit_rect(e);
-                if rect.contains(pt) {
+                if point_in_rotated_rect(pt, rect_to_array(rect), e.rotation_deg) {
                     best = Some(LipiTextHit::EditedRun {
                         edited: e.clone(),
                         rect,
+                        rotation_deg: e.rotation_deg,
                     });
                 }
             }
@@ -12822,6 +14003,7 @@ mod tests {
             font_path: None,
             font_face_index: 0,
             box_width: None,
+            rotation_deg: 0.0,
         });
         let note1 = Annotation::Text(TextAnnotation {
             page_uid: 1,
@@ -12834,6 +14016,7 @@ mod tests {
             font_path: None,
             font_face_index: 0,
             box_width: None,
+            rotation_deg: 0.0,
         });
         let anns = vec![note0, note1];
 
@@ -12882,6 +14065,7 @@ mod tests {
             style: TextFormatStyle::from_basic("Dummy".to_string(), 12.0, [0, 0, 0], false, false),
             box_width: None,
             offset_pt: [20.0, 10.0],
+            rotation_deg: 0.0,
         };
         let anns2 = vec![Annotation::EditedText(edited)];
         assert!(find_lipi_text_hit(&anns2, egui::pos2(105.0, 205.0)).is_none());
@@ -12889,6 +14073,55 @@ mod tests {
             Some(LipiTextHit::EditedRun { edited, .. }) => assert_eq!(edited.id, 7),
             _ => panic!("expected EditedRun hit on expanded moved text"),
         }
+    }
+
+    #[test]
+    fn rotated_text_hit_test_matches_90_degree_box() {
+        let rotated_note = TextAnnotation {
+            page_uid: 1,
+            x: 100.0,
+            y: 100.0,
+            text: "Rotated Text Box".to_string(),
+            font_size: 14.0,
+            color: [0, 0, 0],
+            style: TextFormatStyle::default(),
+            font_path: None,
+            font_face_index: 0,
+            box_width: Some(120.0),
+            rotation_deg: 90.0,
+        };
+        let rect = added_text_hit_rect(&rotated_note);
+        let center = rect.center();
+        let anns = vec![Annotation::Text(rotated_note)];
+
+        // Far along the unrotated X axis should miss once rotated 90 degrees.
+        assert!(find_lipi_text_hit(&anns, egui::pos2(center.x + 50.0, center.y)).is_none());
+        // Far along the rotated Y axis should hit.
+        assert!(find_lipi_text_hit(&anns, egui::pos2(center.x, center.y + 50.0)).is_some());
+    }
+
+    #[test]
+    fn rotated_editor_hit_test_covers_rotated_box_and_move_pill() {
+        let center = egui::pos2(300.0, 300.0);
+        let size = egui::vec2(140.0, 36.0);
+        let rot_deg = 310.0; // -50° tilt matching user screenshot
+
+        // Point directly above the rotated top edge (where Move pill sits) must stay inside.
+        let move_pill_pos = center + rotate_vec(egui::vec2(-40.0, -size.y * 0.5 - 12.0), rot_deg);
+        assert!(point_in_rotated_editor_or_controls(
+            move_pill_pos,
+            center,
+            size,
+            rot_deg
+        ));
+
+        // Point far away horizontally from the upright rect must commit (outside).
+        assert!(!point_in_rotated_editor_or_controls(
+            egui::pos2(center.x + 120.0, center.y),
+            center,
+            size,
+            rot_deg
+        ));
     }
 
     #[test]

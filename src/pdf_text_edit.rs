@@ -71,6 +71,8 @@ pub struct EditedTextRun {
     pub box_width: Option<f32>,
     /// Display-space drag offset `[dx, dy]` in page points (top-left origin).
     pub offset_pt: [f32; 2],
+    /// Clockwise rotation around the center of the edited text box in display degrees (`0..360`).
+    pub rotation_deg: f32,
 }
 
 #[derive(Clone, Debug)]
@@ -819,10 +821,12 @@ fn rewrite_ops_blanking(ops: &[Operation], targets: &HashMap<usize, f64>) -> Vec
 
 /// Embed all resolved TrueType fonts used by `edits` on `page_id`, strip original ops,
 /// and return the PDF overlay operations drawing the replacement text (selectable & searchable!).
+#[allow(clippy::too_many_arguments)]
 pub fn bake_edited_text_on_page(
     doc: &mut Document,
     page_id: ObjectId,
     page_index: usize,
+    page_crop_box: [f32; 4],
     page_rotate: i64,
     edits: &[&EditedTextRun],
     font_obj_cache: &mut HashMap<(PathBuf, u32), ObjectId>,
@@ -886,27 +890,6 @@ pub fn bake_edited_text_on_page(
             continue;
         };
 
-        // Preserve original orientation/skew via unit direction from eff_matrix, shifted by
-        // user drag offset in display space (mapped accurately for page rotation).
-        let m = e.original.eff_matrix;
-        let sx = (m[0] * m[0] + m[1] * m[1]).sqrt().max(1e-4);
-        let sy = (m[2] * m[2] + m[3] * m[3]).sqrt().max(1e-4);
-        let ox = f64::from(e.offset_pt[0]);
-        let oy = f64::from(e.offset_pt[1]);
-        let (dx_pdf, dy_pdf) = match page_rotate.rem_euclid(360) {
-            90 => (oy, ox),
-            180 => (-ox, oy),
-            270 => (-oy, -ox),
-            _ => (ox, -oy),
-        };
-        let base_cm = [
-            m[0] / sx,
-            m[1] / sx,
-            m[2] / sy,
-            m[3] / sy,
-            m[4] + dx_pdf,
-            m[5] + dy_pdf,
-        ];
         let block_w = e
             .box_width
             .map(|w| f64::from(w.max(12.0)))
@@ -915,6 +898,42 @@ pub fn bake_edited_text_on_page(
         let mut style = e.style.clone();
         style.font_size = e.font_size.max(1.0);
         style.color_rgb = e.color_rgb;
+
+        let base_cm = if e.rotation_deg.abs() > 1e-4 {
+            let [bx, by, obw, obh] = e.original.display_bbox;
+            let bw = e.box_width.unwrap_or(obw).max(12.0);
+            let lc = e.new_text.split('\n').count().max(1) as f32;
+            let bh = obh.max(lc * style.line_height_pt()).max(style.font_size * 1.25);
+            let x = bx + e.offset_pt[0];
+            let y = by + e.offset_pt[1];
+            rotated_text_base_cm(
+                page_crop_box,
+                page_rotate,
+                [x, y, bw, bh],
+                style.font_size,
+                e.rotation_deg,
+            )
+        } else {
+            let m = e.original.eff_matrix;
+            let sx = (m[0] * m[0] + m[1] * m[1]).sqrt().max(1e-4);
+            let sy = (m[2] * m[2] + m[3] * m[3]).sqrt().max(1e-4);
+            let ox = f64::from(e.offset_pt[0]);
+            let oy = f64::from(e.offset_pt[1]);
+            let (dx_pdf, dy_pdf) = match page_rotate.rem_euclid(360) {
+                90 => (oy, ox),
+                180 => (-ox, oy),
+                270 => (-oy, -ox),
+                _ => (ox, -oy),
+            };
+            [
+                m[0] / sx,
+                m[1] / sx,
+                m[2] / sy,
+                m[3] / sy,
+                m[4] + dx_pdf,
+                m[5] + dy_pdf,
+            ]
+        };
 
         ops.extend(emit_formatted_ttf_ops(
             &face,
@@ -928,6 +947,46 @@ pub fn bake_edited_text_on_page(
     }
 
     Ok(ops)
+}
+
+/// Compute the PDF `cm` matrix for a text block whose unrotated top-left display box is
+/// `rect = [x, y, w, h]`, rotated clockwise around its center by `rotation_deg` in display space.
+pub fn rotated_text_base_cm(
+    crop_box: [f32; 4],
+    page_rotate: i64,
+    rect: [f32; 4],
+    font_size: f32,
+    rotation_deg: f32,
+) -> [f64; 6] {
+    let [x, y, w, h] = rect;
+    let cx = x + w * 0.5;
+    let cy = y + h * 0.5;
+    let (s, c) = rotation_deg.to_radians().sin_cos();
+    let tl_dx = -w * 0.5 * c + h * 0.5 * s;
+    let tl_dy = -w * 0.5 * s - h * 0.5 * c;
+    // First-line baseline sits `font_size` below top-left along rotated +Y_down = (-s, c).
+    let bl_x_disp = cx + tl_dx - s * font_size;
+    let bl_y_disp = cy + tl_dy + c * font_size;
+
+    let [x0, y0, x1, y1] = crop_box;
+    let (px, py) = match page_rotate.rem_euclid(360) {
+        90 => (x0 + bl_y_disp, y0 + bl_x_disp),
+        180 => (x1 - bl_x_disp, y0 + bl_y_disp),
+        270 => (x1 - bl_y_disp, y1 - bl_x_disp),
+        _ => (x0 + bl_x_disp, y1 - bl_y_disp),
+    };
+    let disp_vec_to_pdf = |vx: f32, vy: f32| -> (f64, f64) {
+        let (dx, dy) = match page_rotate.rem_euclid(360) {
+            90 => (vy, vx),
+            180 => (-vx, vy),
+            270 => (-vy, -vx),
+            _ => (vx, -vy),
+        };
+        (f64::from(dx), f64::from(dy))
+    };
+    let (a, b) = disp_vec_to_pdf(c, s);
+    let (cc, d) = disp_vec_to_pdf(s, -c);
+    [a, b, cc, d, f64::from(px), f64::from(py)]
 }
 
 /// Embed a TrueType font (reusing `font_obj_cache`) and emit formatted PDF operations for an
@@ -1829,12 +1888,14 @@ mod tests {
             style: TextFormatStyle::from_basic("Arial", 16.0, [0, 0, 0], false, false),
             box_width: None,
             offset_pt: [0.0, 0.0],
+            rotation_deg: 0.0,
         };
         let mut cache = HashMap::new();
         let overlay = bake_edited_text_on_page(
             &mut doc,
             page_id,
             0,
+            [0.0, 0.0, 595.0, 842.0],
             0,
             &[&edit],
             &mut cache,
@@ -1880,5 +1941,23 @@ endcmap
         assert_eq!(parsed.get(&2).map(String::as_str), Some("i"));
         assert_eq!(parsed.get(&0x10).map(String::as_str), Some("A"));
         assert_eq!(parsed.get(&0x12).map(String::as_str), Some("C"));
+    }
+
+    #[test]
+    fn rotated_text_base_cm_matches_zero_and_90_cw() {
+        let crop = [0.0, 0.0, 595.0, 842.0];
+        let cm0 = rotated_text_base_cm(crop, 0, [100.0, 200.0, 120.0, 20.0], 14.0, 0.0);
+        assert!((cm0[0] - 1.0).abs() < 1e-5);
+        assert!((cm0[1] - 0.0).abs() < 1e-5);
+        assert!((cm0[2] - 0.0).abs() < 1e-5);
+        assert!((cm0[3] - 1.0).abs() < 1e-5);
+        assert!((cm0[4] - 100.0).abs() < 1e-4);
+        assert!((cm0[5] - (842.0 - 214.0)).abs() < 1e-4);
+
+        let cm90 = rotated_text_base_cm(crop, 0, [100.0, 200.0, 120.0, 20.0], 14.0, 90.0);
+        assert!(cm90[0].abs() < 1e-5);
+        assert!((cm90[1] + 1.0).abs() < 1e-5);
+        assert!((cm90[2] - 1.0).abs() < 1e-5);
+        assert!(cm90[3].abs() < 1e-5);
     }
 }
