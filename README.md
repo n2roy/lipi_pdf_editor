@@ -9,7 +9,7 @@
 </p>
 
 <p align="center">
-  <img src="https://img.shields.io/badge/version-1.0.7-blue" alt="Version 1.0.7" />
+  <img src="https://img.shields.io/badge/version-1.0.8-blue" alt="Version 1.0.8" />
   <img src="https://img.shields.io/badge/built%20with-Rust%202024-orange" alt="Rust 2024" />
   <img src="https://img.shields.io/badge/platform-Windows-0078D6" alt="Windows" />
 </p>
@@ -17,8 +17,8 @@
 ---
 
 <p align="center">
-  <a href="https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.7.exe">
-    <img src="https://img.shields.io/badge/Download%20Latest-v1.0.7%20(.exe)-2276D2?style=for-the-badge&logo=windows&logoColor=white" alt="Download Lipi PDF Editor v1.0.7" />
+  <a href="https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.8.exe">
+    <img src="https://img.shields.io/badge/Download%20Latest-v1.0.8%20(.exe)-2276D2?style=for-the-badge&logo=windows&logoColor=white" alt="Download Lipi PDF Editor v1.0.8" />
   </a>
 </p>
 
@@ -26,7 +26,8 @@
 
 | Version | Installer | Size | Notes |
 | :--- | :--- | :--- | :--- |
-| **v1.0.7 (Latest)** | [LipiPDFEditor-Setup-1.0.7.exe](https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.7.exe) | 6.31 MB | Added **offline PDF Search (`Ctrl+F`)** with built-in **Windows Native OCR** for scanned PDFs (triggers on **Search**, **Edit Text**, and **Select / View**), character-level read-only text selection &amp; copy (`Ctrl+C`, `Ctrl+A`, **Copy** pill), new **`Insert ▾`** dropdown menu (**Insert Text**, **Insert Image**, **Insert Shape**), and fixed **auto-updater** (asks permission with release notes, **Don't remind me** / **Remind me later** / **Update**, and proper UAC elevation + relaunch) |
+| **v1.0.8 (Latest)** | [LipiPDFEditor-Setup-1.0.8.exe](https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.8.exe) | 6.31 MB | Fixed **Edit Text** shifting subsequent lines inside multi-line `BT...ET` PDFs (preserves `Tlm` across `Td`/`TD`/`T*` and sibling runs), renamed `Select / View` to **`Select/Apply`**, and upgraded **Clone Brush** to Photoshop-style aligned reticle tracking that moves with the mouse pointer |
+| **v1.0.7** | [LipiPDFEditor-Setup-1.0.7.exe](https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.7.exe) | 6.31 MB | Added **offline PDF Search (`Ctrl+F`)** with built-in **Windows Native OCR** for scanned PDFs (triggers on **Search**, **Edit Text**, and **Select / View**), character-level read-only text selection &amp; copy (`Ctrl+C`, `Ctrl+A`, **Copy** pill), new **`Insert ▾`** dropdown menu (**Insert Text**, **Insert Image**, **Insert Shape**), and fixed **auto-updater** (asks permission with release notes, **Don't remind me** / **Remind me later** / **Update**, and proper UAC elevation + relaunch) |
 | **v1.0.6** | [LipiPDFEditor-Setup-1.0.6.exe](https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.6.exe) | 6.26 MB | Added local offline **Compress PDF** tool (PDF24-style modal with live Before/After preview, estimated size savings, **DPI**, **Image quality**, **Desaturate / Grayscale**, **Remove shadows**, **Remove noise / whiten background**, **Crisp scan contrast**, and quick presets) |
 | **v1.0.5** | [LipiPDFEditor-Setup-1.0.5.exe](https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.5.exe) | 6.22 MB | **Rotated text editing** directly at the tilted angle (with rotated `Move` pill, degree badge, resize handles, selection &amp; caret), sleeker Photoshop-style thin rotate cursor, permanent **Unlock PDF** toolbar button (saves `*-unlocked.pdf` copy &amp; reopens automatically), and seamless **auto-update** (silent download, restart &amp; dirty-file save warning) |
 | **v1.0.4** | [LipiPDFEditor-Setup-1.0.4.exe](https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.4.exe) | 6.20 MB | Added **Add Shape** gallery (23 vector shapes with resize, rotate, fill/stroke/opacity &amp; vector PDF export), click any Lipi-added/edited text (live or saved) to enter **Edit Text** mode, fixed **Add Text** outside-click for non-empty boxes, and added red **Delete** button for selected text boxes |
@@ -99,7 +100,7 @@ Browse all installers: [github.com/n2roy/lipi_pdf_editor/tree/master/installer](
 
 ### Offline Search, OCR &amp; Text Selection
 - **Search (`Ctrl+F` or magnifying glass between `Info` and `?`)** — case-insensitive search across all pages with match counter (`2 of 15`), `‹ Prev` / `Next ›` (`Enter` / `Shift+Enter`), auto-scroll, and yellow/orange highlight boxes over matched words.
-- **100% Offline OCR (Scanned / Image-Based PDFs)** — uses Windows Native OCR (`Windows.Media.Ocr`) with zero downloads or extra bloat. Automatically activates with a live progress dialog (`Reading page X of Y...` + **Cancel**) when clicking **`Select / View`**, **`Edit Text`**, or **`Search`** on a scanned PDF, and caches results per document in memory.
+- **100% Offline OCR (Scanned / Image-Based PDFs)** — uses Windows Native OCR (`Windows.Media.Ocr`) with zero downloads or extra bloat. Automatically activates with a live progress dialog (`Reading page X of Y...` + **Cancel**) when clicking **`Select/Apply`**, **`Edit Text`**, or **`Search`** on a scanned PDF, and caches results per document in memory.
 - **Character-Level Read-Only Text Selection &amp; Copy** — drag across vector text or read-only OCR text like a text editor, double-click to select a word, `Ctrl+A` to select the page, and copy via **`Ctrl+C`** or the floating **`Copy`** pill (`Read-only OCR` badge shown for scanned picture text).
 
 ### Printing, Compression, Security & Theme
@@ -125,7 +126,7 @@ Browse all installers: [github.com/n2roy/lipi_pdf_editor/tree/master/installer](
 | `Ctrl+Shift+S` | Save As |
 | `Ctrl+P` | Print PDF |
 | `Ctrl+F` | Search text in PDF (triggers offline OCR on scanned PDFs) |
-| `Ctrl+C` / `Ctrl+A` | Copy selected text / Select all text on page (in `Select / View` or OCR `Edit Text`) |
+| `Ctrl+C` / `Ctrl+A` | Copy selected text / Select all text on page (in `Select/Apply` or OCR `Edit Text`) |
 | `Ctrl+W` | Close active tab |
 | `Ctrl+Tab` / `Ctrl+Shift+Tab` | Next / Previous tab |
 | `Ctrl+Z` | Undo last edit on page |
@@ -143,7 +144,7 @@ Browse all installers: [github.com/n2roy/lipi_pdf_editor/tree/master/installer](
 
 ## Installation (Windows)
 
-Download and run [**LipiPDFEditor-Setup-1.0.7.exe (Latest)**](https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.7.exe) (or pick a version from the [Download table](#download-windows-installer) at the top):
+Download and run [**LipiPDFEditor-Setup-1.0.8.exe (Latest)**](https://github.com/n2roy/lipi_pdf_editor/raw/master/installer/LipiPDFEditor-Setup-1.0.8.exe) (or pick a version from the [Download table](#download-windows-installer) at the top):
 - Optional Desktop and Start Menu shortcuts with the Lipi app icon
 - Adds **Open with Lipi PDF Editor** to the `.pdf` right-click menu
 - Registers Lipi PDF Editor in Windows **Open With** and **Default Apps**
@@ -168,7 +169,7 @@ cargo test
 # Build optimized release binary (target\release\lipi_pdf_editor.exe)
 cargo build --release
 
-# Build release binary + Windows installer (installer\LipiPDFEditor-Setup-1.0.7.exe)
+# Build release binary + Windows installer (installer\LipiPDFEditor-Setup-1.0.8.exe)
 powershell -NoProfile -ExecutionPolicy Bypass -File installer\build_installer.ps1
 ```
 

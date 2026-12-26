@@ -775,42 +775,168 @@ pub fn strip_text_run_ops(
     Ok(())
 }
 
-fn rewrite_ops_blanking(ops: &[Operation], targets: &HashMap<usize, f64>) -> Vec<Operation> {
-    let mut out = Vec::with_capacity(ops.len() + targets.len());
-    for (idx, op) in ops.iter().enumerate() {
-        let Some(&adv) = targets.get(&idx) else {
-            out.push(op.clone());
-            continue;
-        };
+fn has_unstripped_text_on_same_line(
+    ops: &[Operation],
+    start_idx: usize,
+    targets: &HashMap<usize, f64>,
+) -> bool {
+    for (offset, op) in ops[start_idx..].iter().enumerate() {
+        let abs_idx = start_idx + offset;
         match op.operator.as_str() {
+            "Td" | "TD" | "T*" | "Tm" | "ET" | "'" | "\"" => return false,
             "Tj" | "TJ" => {
-                if adv.abs() > 1e-4 {
-                    out.push(Operation::new(
-                        "Td",
-                        vec![Object::Real(adv), Object::Real(0.0)],
-                    ));
+                if !targets.contains_key(&abs_idx) {
+                    return true;
                 }
             }
-            "'" => {
-                out.push(Operation::new("T*", vec![]));
-                if adv.abs() > 1e-4 {
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Strip target text-showing operators while keeping BOTH `Tm` (for any remaining sibling runs
+/// on the same line) and `Tlm` (the left margin used by subsequent `Td`, `TD`, `T*`, `'`, and
+/// `"` operators in the same `BT...ET` block) mathematically exact.
+fn rewrite_ops_blanking(ops: &[Operation], targets: &HashMap<usize, f64>) -> Vec<Operation> {
+    let mut out = Vec::with_capacity(ops.len() + targets.len());
+    let mut leading = 0.0_f64;
+    let mut leading_stack: Vec<f64> = Vec::new();
+    // Tracks any horizontal shift we temporarily applied to `Tlm` via `adv 0 Td` to preserve a
+    // following sibling `Tj`/`TJ` on the same line; undone on the very next line-moving operator.
+    let mut pending_tlm_x = 0.0_f64;
+
+    let emit_compensated_newline = |out: &mut Vec<Operation>, pending_x: &mut f64, lead: f64| {
+        if pending_x.abs() > 1e-4 {
+            out.push(Operation::new(
+                "Td",
+                vec![Object::Real(-*pending_x), Object::Real(-lead)],
+            ));
+            *pending_x = 0.0;
+        } else {
+            out.push(Operation::new("T*", vec![]));
+        }
+    };
+
+    for (idx, op) in ops.iter().enumerate() {
+        if let Some(&adv) = targets.get(&idx) {
+            let need_same_line_advance =
+                adv.abs() > 1e-4 && has_unstripped_text_on_same_line(ops, idx + 1, targets);
+            match op.operator.as_str() {
+                "Tj" | "TJ" => {
+                    if need_same_line_advance {
+                        out.push(Operation::new(
+                            "Td",
+                            vec![Object::Real(adv), Object::Real(0.0)],
+                        ));
+                        pending_tlm_x += adv;
+                    }
+                }
+                "'" => {
+                    emit_compensated_newline(&mut out, &mut pending_tlm_x, leading);
+                    if need_same_line_advance {
+                        out.push(Operation::new(
+                            "Td",
+                            vec![Object::Real(adv), Object::Real(0.0)],
+                        ));
+                        pending_tlm_x += adv;
+                    }
+                }
+                "\"" => {
+                    if op.operands.len() >= 2 {
+                        out.push(Operation::new("Tw", vec![op.operands[0].clone()]));
+                        out.push(Operation::new("Tc", vec![op.operands[1].clone()]));
+                    }
+                    emit_compensated_newline(&mut out, &mut pending_tlm_x, leading);
+                    if need_same_line_advance {
+                        out.push(Operation::new(
+                            "Td",
+                            vec![Object::Real(adv), Object::Real(0.0)],
+                        ));
+                        pending_tlm_x += adv;
+                    }
+                }
+                _ => out.push(op.clone()),
+            }
+            continue;
+        }
+
+        match op.operator.as_str() {
+            "q" => {
+                leading_stack.push(leading);
+                out.push(op.clone());
+            }
+            "Q" => {
+                if let Some(prev) = leading_stack.pop() {
+                    leading = prev;
+                }
+                out.push(op.clone());
+            }
+            "TL" => {
+                if let Some(v) = op.operands.first().and_then(obj_f64) {
+                    leading = v;
+                }
+                out.push(op.clone());
+            }
+            "BT" | "ET" | "Tm" => {
+                pending_tlm_x = 0.0;
+                out.push(op.clone());
+            }
+            "Td" => {
+                if pending_tlm_x.abs() > 1e-4
+                    && let (Some(tx), Some(ty)) = (
+                        op.operands.first().and_then(obj_f64),
+                        op.operands.get(1).and_then(obj_f64),
+                    )
+                {
                     out.push(Operation::new(
                         "Td",
-                        vec![Object::Real(adv), Object::Real(0.0)],
+                        vec![Object::Real(tx - pending_tlm_x), Object::Real(ty)],
                     ));
+                    pending_tlm_x = 0.0;
+                } else {
+                    out.push(op.clone());
+                }
+            }
+            "TD" => {
+                if let (Some(tx), Some(ty)) = (
+                    op.operands.first().and_then(obj_f64),
+                    op.operands.get(1).and_then(obj_f64),
+                ) {
+                    leading = -ty;
+                    if pending_tlm_x.abs() > 1e-4 {
+                        out.push(Operation::new("TL", vec![Object::Real(-ty)]));
+                        out.push(Operation::new(
+                            "Td",
+                            vec![Object::Real(tx - pending_tlm_x), Object::Real(ty)],
+                        ));
+                        pending_tlm_x = 0.0;
+                    } else {
+                        out.push(op.clone());
+                    }
+                } else {
+                    out.push(op.clone());
+                }
+            }
+            "T*" => {
+                emit_compensated_newline(&mut out, &mut pending_tlm_x, leading);
+            }
+            "'" => {
+                if pending_tlm_x.abs() > 1e-4 {
+                    emit_compensated_newline(&mut out, &mut pending_tlm_x, leading);
+                    out.push(Operation::new("Tj", op.operands.clone()));
+                } else {
+                    out.push(op.clone());
                 }
             }
             "\"" => {
-                if op.operands.len() >= 2 {
+                if pending_tlm_x.abs() > 1e-4 && op.operands.len() >= 3 {
                     out.push(Operation::new("Tw", vec![op.operands[0].clone()]));
                     out.push(Operation::new("Tc", vec![op.operands[1].clone()]));
-                }
-                out.push(Operation::new("T*", vec![]));
-                if adv.abs() > 1e-4 {
-                    out.push(Operation::new(
-                        "Td",
-                        vec![Object::Real(adv), Object::Real(0.0)],
-                    ));
+                    emit_compensated_newline(&mut out, &mut pending_tlm_x, leading);
+                    out.push(Operation::new("Tj", vec![op.operands[2].clone()]));
+                } else {
+                    out.push(op.clone());
                 }
             }
             _ => out.push(op.clone()),
@@ -1959,5 +2085,109 @@ endcmap
         assert!((cm90[1] + 1.0).abs() < 1e-5);
         assert!((cm90[2] - 1.0).abs() < 1e-5);
         assert!(cm90[3].abs() < 1e-5);
+    }
+
+    #[test]
+    fn stripping_line_inside_bt_et_never_shifts_subsequent_lines_or_siblings() {
+        // Case 1: Multi-line bill layout using Td / T* relative positioning (WBSEDCL regression).
+        let stream = b"BT /F1 10 Tf 12 TL 50 750 Td \
+            (Header Line) Tj \
+            T* \
+            (NORTH 24 PARGANAS,Pin - 700160     Next Reading Date :16.12.2026-20.12.2026) Tj \
+            0 -12 Td \
+            (ConsumerId : 107145249) Tj \
+            T* \
+            (Tariff Class : A) Tj \
+            ET";
+        let mut doc = make_text_pdf(stream, true);
+        let page_id = *doc.get_pages().get(&1).unwrap();
+        let PageTextKind::EditableText(runs) =
+            extract_page_text_runs(&doc, page_id, 1, [0.0, 0.0, 595.0, 842.0], 0)
+        else {
+            panic!("expected editable runs");
+        };
+        let pin_run = runs
+            .iter()
+            .find(|r| r.text.contains("700160"))
+            .expect("pin run");
+        let consumer_before = runs
+            .iter()
+            .find(|r| r.text.contains("ConsumerId"))
+            .expect("consumer before")
+            .display_bbox;
+        let tariff_before = runs
+            .iter()
+            .find(|r| r.text.contains("Tariff"))
+            .expect("tariff before")
+            .display_bbox;
+
+        strip_text_run_ops(&mut doc, page_id, &pin_run.ops).expect("strip pin run");
+
+        let PageTextKind::EditableText(after) =
+            extract_page_text_runs(&doc, page_id, 1, [0.0, 0.0, 595.0, 842.0], 0)
+        else {
+            panic!("expected remaining lines");
+        };
+        assert!(!after.iter().any(|r| r.text.contains("700160")));
+        let consumer_after = after
+            .iter()
+            .find(|r| r.text.contains("ConsumerId"))
+            .expect("consumer after")
+            .display_bbox;
+        let tariff_after = after
+            .iter()
+            .find(|r| r.text.contains("Tariff"))
+            .expect("tariff after")
+            .display_bbox;
+        assert!(
+            (consumer_after[0] - consumer_before[0]).abs() < 0.05
+                && (consumer_after[1] - consumer_before[1]).abs() < 0.05,
+            "ConsumerId shifted: before={consumer_before:?} after={consumer_after:?}"
+        );
+        assert!(
+            (tariff_after[0] - tariff_before[0]).abs() < 0.05
+                && (tariff_after[1] - tariff_before[1]).abs() < 0.05,
+            "Tariff shifted: before={tariff_before:?} after={tariff_after:?}"
+        );
+
+        // Case 2: Stripping the first of two consecutive Tj ops keeps BOTH the sibling X and next line X!
+        let stream2 = b"BT /F1 10 Tf 12 TL 50 700 Td (DropMe) Tj (StayRight) Tj 0 -12 Td (NextLeft) Tj ET";
+        let mut doc2 = make_text_pdf(stream2, true);
+        let page2 = *doc2.get_pages().get(&1).unwrap();
+        let PageTextKind::EditableText(runs2) =
+            extract_page_text_runs(&doc2, page2, 1, [0.0, 0.0, 595.0, 842.0], 0)
+        else {
+            panic!("expected runs2");
+        };
+        // Strip only the FIRST raw op (DropMe) while keeping StayRight and NextLeft intact.
+        let first_op = runs2[0].ops[0].clone();
+        let next_before = runs2
+            .iter()
+            .find(|r| r.text.contains("NextLeft"))
+            .expect("next before")
+            .display_bbox;
+        strip_text_run_ops(&mut doc2, page2, &[first_op]).expect("strip DropMe");
+        let PageTextKind::EditableText(after2) =
+            extract_page_text_runs(&doc2, page2, 1, [0.0, 0.0, 595.0, 842.0], 0)
+        else {
+            panic!("expected after2");
+        };
+        assert!(!after2.iter().any(|r| r.text.contains("DropMe")));
+        let stay = after2
+            .iter()
+            .find(|r| r.text.contains("StayRight"))
+            .expect("StayRight kept")
+            .display_bbox;
+        let next_after = after2
+            .iter()
+            .find(|r| r.text.contains("NextLeft"))
+            .expect("NextLeft kept")
+            .display_bbox;
+        assert!(stay[0] > 55.0, "StayRight should stay shifted past DropMe: {stay:?}");
+        assert!(
+            (next_after[0] - next_before[0]).abs() < 0.05
+                && (next_after[1] - next_before[1]).abs() < 0.05,
+            "NextLeft shifted: before={next_before:?} after={next_after:?}"
+        );
     }
 }

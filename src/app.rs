@@ -109,7 +109,7 @@ enum ToolMode {
 impl ToolMode {
     fn label(self) -> &'static str {
         match self {
-            Self::Select => "Select / View",
+            Self::Select => "Select/Apply",
             Self::EditText => "Edit Text",
             Self::AddText => "Insert Text",
             Self::Highlight => "Highlight",
@@ -398,6 +398,7 @@ struct ParkedDocument {
     last_visible_page_rect_pt: Option<egui::Rect>,
     brush_picking_color: bool,
     clone_source_pt: Option<egui::Pos2>,
+    clone_offset: Option<egui::Vec2>,
     clone_picking_source: bool,
     active_stroke: Option<ActivePaintStroke>,
     active_eraser: Option<ActiveEraserStroke>,
@@ -545,6 +546,7 @@ pub struct LipiApp {
     clone_size: f32,
     clone_smoothness: f32,
     clone_source_pt: Option<egui::Pos2>,
+    clone_offset: Option<egui::Vec2>,
     clone_picking_source: bool,
     active_stroke: Option<ActivePaintStroke>,
 
@@ -680,6 +682,7 @@ impl LipiApp {
             clone_size: 24.0,
             clone_smoothness: 0.50,
             clone_source_pt: None,
+            clone_offset: None,
             clone_picking_source: false,
             active_stroke: None,
             eraser_size: 24.0,
@@ -1181,6 +1184,7 @@ impl LipiApp {
             last_visible_page_rect_pt: self.last_visible_page_rect_pt.take(),
             brush_picking_color: std::mem::take(&mut self.brush_picking_color),
             clone_source_pt: self.clone_source_pt.take(),
+            clone_offset: self.clone_offset.take(),
             clone_picking_source: std::mem::take(&mut self.clone_picking_source),
             active_stroke: self.active_stroke.take(),
             active_eraser: self.active_eraser.take(),
@@ -1231,6 +1235,7 @@ impl LipiApp {
         self.last_visible_page_rect_pt = parked.last_visible_page_rect_pt;
         self.brush_picking_color = parked.brush_picking_color;
         self.clone_source_pt = parked.clone_source_pt;
+        self.clone_offset = parked.clone_offset;
         self.clone_picking_source = parked.clone_picking_source;
         self.active_stroke = parked.active_stroke;
         self.active_eraser = parked.active_eraser;
@@ -1337,6 +1342,7 @@ impl LipiApp {
             self.last_visible_page_rect_pt = None;
             self.brush_picking_color = false;
             self.clone_source_pt = None;
+            self.clone_offset = None;
             self.clone_picking_source = false;
             self.page_undo.clear();
             self.page_text_cache = None;
@@ -1447,6 +1453,7 @@ impl LipiApp {
                 self.last_visible_page_rect_pt = None;
                 self.brush_picking_color = false;
                 self.clone_source_pt = None;
+                self.clone_offset = None;
                 self.clone_picking_source = false;
                 self.page_undo.clear();
                 self.page_text_cache = None;
@@ -2355,6 +2362,7 @@ impl LipiApp {
                 self.active_stroke = None;
                 self.active_eraser = None;
                 self.clone_source_pt = None;
+                self.clone_offset = None;
                 self.brush_picking_color = false;
                 if self.tool == ToolMode::CloneBrush {
                     self.clone_picking_source = true;
@@ -2580,6 +2588,7 @@ impl LipiApp {
             self.clear_overlay_caches();
             self.image_drag = None;
             self.clone_source_pt = None;
+            self.clone_offset = None;
             self.sync_renderer_from_doc();
             if rotated == 1 {
                 self.set_status(
@@ -2660,6 +2669,7 @@ impl LipiApp {
                 self.image_drag = None;
                 self.shape_drag = None;
                 self.clone_source_pt = None;
+                self.clone_offset = None;
                 if let Some(uid) = page_uid {
                     self.page_undo.remove(&uid);
                 }
@@ -2683,6 +2693,7 @@ impl LipiApp {
                 self.image_drag = None;
                 self.shape_drag = None;
                 self.clone_source_pt = None;
+                self.clone_offset = None;
                 self.page_undo.clear();
                 self.sync_renderer_from_doc();
                 self.set_status(
@@ -3332,7 +3343,7 @@ impl LipiApp {
                                     ToolMode::Select.label(),
                                 )
                                 .on_hover_text(
-                                    "Select / View — select & copy text (runs offline OCR on scanned PDFs, read-only)",
+                                    "Select/Apply — select & copy text (runs offline OCR on scanned PDFs, read-only)",
                                 )
                                 .clicked()
                                 {
@@ -4792,6 +4803,7 @@ impl LipiApp {
                                     if self.clone_source_pt.is_some() && ui.button("Clear").clicked()
                                     {
                                         self.clone_source_pt = None;
+                                        self.clone_offset = None;
                                         self.clone_picking_source = true;
                                     }
 
@@ -7194,6 +7206,7 @@ impl LipiApp {
                 if primary_pressed {
                     let pt = to_page_pt(pos);
                     self.clone_source_pt = Some(pt);
+                    self.clone_offset = None;
                     self.clone_picking_source = false;
                     self.set_status(
                         format!(
@@ -7210,7 +7223,9 @@ impl LipiApp {
             return;
         }
 
-        // Always show source reticle when set (tracking offset live during a stroke!)
+        // Photoshop-style Aligned Clone reticle: once the first clone stroke locks the
+        // `(source - cursor)` offset, the reference crosshair continuously moves with the mouse
+        // pointer BOTH during a stroke and while hovering between strokes.
         if let Some(stroke) = &self.active_stroke
             && let ActiveStrokeKind::Clone { offset, .. } = &stroke.kind
             && let Some(pos) = pointer_pos
@@ -7218,6 +7233,12 @@ impl LipiApp {
             let cur_pt = to_page_pt(pos);
             let src_screen = page_origin + (cur_pt + *offset).to_vec2() * self.zoom;
             paint_source_reticle(painter, src_screen, stroke.radius * self.zoom);
+        } else if let Some(offset) = self.clone_offset
+            && let Some(pos) = pointer_pos
+        {
+            let cur_pt = to_page_pt(pos);
+            let src_screen = page_origin + (cur_pt + offset).to_vec2() * self.zoom;
+            paint_source_reticle(painter, src_screen, self.clone_size * 0.5 * self.zoom);
         } else if let Some(src) = self.clone_source_pt {
             let src_screen = page_origin + src.to_vec2() * self.zoom;
             paint_source_reticle(painter, src_screen, self.clone_size * 0.5 * self.zoom);
@@ -7250,10 +7271,13 @@ impl LipiApp {
                         self.doc.as_ref().and_then(|d| d.page_uid_at(self.current_page))
                 {
                     let start_pt = to_page_pt(pos);
+                    // Lock the aligned offset on the first clone click after picking a source;
+                    // subsequent strokes keep the exact same moving offset like Photoshop!
+                    let offset = *self.clone_offset.get_or_insert(src_pt - start_pt);
                     let radius = (self.clone_size * 0.5).max(1.0);
                     let snapshot = Arc::new(build_page_composite(page_image, base_size, page_anns));
                     let kind = ActiveStrokeKind::Clone {
-                        offset: src_pt - start_pt,
+                        offset,
                         source_snapshot: snapshot,
                     };
                     let mut stroke = ActivePaintStroke::new(
@@ -10803,7 +10827,7 @@ impl LipiApp {
                 self.search_cache.index_generation =
                     self.search_cache.index_generation.wrapping_add(1);
                 self.set_status(
-                    "Select / View — drag across text to select & press Ctrl+C to copy",
+                    "Select/Apply — drag across text to select & press Ctrl+C to copy",
                     false,
                 );
             }
