@@ -74,6 +74,17 @@ Section "${APP_NAME} (Required)" SecCore
     ${GetSize} "$INSTDIR" "/S=0K" $0 $1 $2
     IntFmt $0 "0x%08X" $0
 
+    ; Detect upgrade over an existing installation BEFORE overwriting DisplayVersion so the
+    ; relaunched app automatically opens the About ("?") window even when updating from v1.0.7
+    ; or older (whose updater did not write just_updated.flag) or when installing manually.
+    ReadRegStr $3 HKLM "${UNINSTALL_KEY}" "DisplayVersion"
+    StrCmp $3 "" skip_updated_flag
+        CreateDirectory "$TEMP\lipi_pdf_updates"
+        FileOpen $4 "$TEMP\lipi_pdf_updates\just_updated.flag" w
+        FileWrite $4 "$3->${APP_VERSION}"
+        FileClose $4
+    skip_updated_flag:
+
     ; Register in Windows Settings -> Apps -> Installed apps
     WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayName" "${APP_NAME}"
     WriteRegStr HKLM "${UNINSTALL_KEY}" "DisplayVersion" "${APP_VERSION}"

@@ -86,3 +86,20 @@ Root: HKLM; Subkey: "Software\RegisteredApplications"; ValueType: string; ValueN
 Filename: "{sys}\ie4uinit.exe"; Parameters: "-show"; Flags: runhidden
 Filename: "{cmd}"; Parameters: "/C start """" ""ms-settings:defaultapps?registeredAppMachine=Lipi%20PDF%20Editor"""; Description: "Set {#AppName} as default PDF viewer (opens Windows Default Apps)"; Flags: nowait postinstall runhidden skipifsilent; Tasks: defaultapps
 Filename: "{app}\{#AppExeName}"; Description: "Launch {#AppName}"; Flags: nowait postinstall skipifsilent
+
+[Code]
+procedure CurStepChanged(CurStep: TSetupStep);
+var
+  PrevVer, FlagDir: String;
+begin
+  if CurStep = ssInstall then
+  begin
+    if RegQueryStringValue(HKLM, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\LipiPDFEditor_is1', 'DisplayVersion', PrevVer)
+       or RegQueryStringValue(HKLM, 'Software\Microsoft\Windows\CurrentVersion\Uninstall\LipiPDFEditor', 'DisplayVersion', PrevVer) then
+    begin
+      FlagDir := ExpandConstant('{tmp}\..\lipi_pdf_updates');
+      ForceDirectories(FlagDir);
+      SaveStringToFile(FlagDir + '\just_updated.flag', PrevVer + '->{#AppVersion}', False);
+    end;
+  end;
+end;
